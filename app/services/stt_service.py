@@ -4,12 +4,42 @@ import json
 import re
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from app.core.config import settings
+
+_WHISPER_HALLUCINATION_PATTERNS = [
+    re.compile(r"(?:hãy|hay)\s*(?:subscribe|subcribe|đăng\s*k[ýí]\s*kênh)", re.IGNORECASE),
+    re.compile(r"\b(?:subscribe|subcribe)\b.*\b(?:kênh|channel|video)\b", re.IGNORECASE),
+    re.compile(r"la\s*la\s*school", re.IGNORECASE),
+    re.compile(r"ghiền\s*mì\s*gõ", re.IGNORECASE),
+    re.compile(r"để\s*không\s*bỏ\s*lỡ\s*những\s*video\s*(?:hấp\s*dẫn|mới\s*nhất|tiếp\s*theo)", re.IGNORECASE),
+    re.compile(r"cảm\s*ơn\s*(?:các\s*bạn|quý\s*vị)\s*đã\s*(?:theo\s*dõi|xem\s*video|lắng\s*nghe).*(?:hẹn\s*gặp\s*lại|đăng\s*ký|subscribe)", re.IGNORECASE),
+    re.compile(r"\b(?:thanks?\s+for\s+watching|please\s+subscribe|subtitles?\s+by|amara\.org)\b", re.IGNORECASE),
+]
+
+
+def _strip_accents(text: str) -> str:
+    text = text.replace("đ", "d").replace("Đ", "D")
+    return "".join(
+        ch for ch in unicodedata.normalize("NFD", text) if unicodedata.category(ch) != "Mn"
+    )
+
+
+def _filter_whisper_hallucination(raw_text: str) -> tuple[str, bool]:
+    """Loại bỏ câu ảo giác phụ đề YouTube kinh điển do Whisper sinh ra khi audio im lặng/nhiễu."""
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        return "", False
+    ascii_cleaned = _strip_accents(cleaned)
+    for pat in _WHISPER_HALLUCINATION_PATTERNS:
+        if pat.search(cleaned) or pat.search(ascii_cleaned):
+            return "", True
+    return cleaned, False
 
 
 class STTService:
@@ -63,6 +93,9 @@ class STTService:
             beam_size=settings.STT_BEAM_SIZE,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 400, "speech_pad_ms": 200},
+            no_speech_threshold=0.6,
+            log_prob_threshold=-1.0,
+            compression_ratio_threshold=2.4,
             initial_prompt=context.strip() or None,
             condition_on_previous_text=False,
         )
@@ -74,10 +107,15 @@ class STTService:
             }
             for segment in segments_iter
         ]
-        raw = " ".join(segment["text"] for segment in segments).strip()
+        raw_unfiltered = " ".join(segment["text"] for segment in segments).strip()
+        raw, hallucination_filtered = _filter_whisper_hallucination(raw_unfiltered)
+        if hallucination_filtered:
+            segments = []
         inference_ms = round((time.perf_counter() - inference_started) * 1000, 3)
         correction_started = time.perf_counter()
         correction = self.correct_terminology(raw)
+        if hallucination_filtered:
+            correction["needs_review"] = True
         correction_ms = round((time.perf_counter() - correction_started) * 1000, 3)
         datastore_source = (
             "supabase"
@@ -88,6 +126,7 @@ class STTService:
         return {
             "raw_transcript": raw,
             **correction,
+            "hallucination_filtered": hallucination_filtered,
             "segments": segments,
             "language": getattr(info, "language", settings.STT_LANGUAGE),
             "language_probability": getattr(info, "language_probability", None),
@@ -143,9 +182,12 @@ class STTService:
             ) from exc
 
         remote_result = remote_job.get("result") or {}
-        raw = str(remote_result.get("raw_transcript") or "").strip()
+        raw_unfiltered = str(remote_result.get("raw_transcript") or "").strip()
+        raw, hallucination_filtered = _filter_whisper_hallucination(raw_unfiltered)
         correction_started = time.perf_counter()
         correction = self.correct_terminology(raw)
+        if hallucination_filtered:
+            correction["needs_review"] = True
         correction_ms = round((time.perf_counter() - correction_started) * 1000, 3)
         datastore_source = (
             "supabase"
@@ -157,6 +199,8 @@ class STTService:
             **remote_result,
             "raw_transcript": raw,
             **correction,
+            "hallucination_filtered": hallucination_filtered,
+            "segments": [] if hallucination_filtered else remote_result.get("segments", []),
             "correction_ms": correction_ms,
             "remote_roundtrip_ms": round((time.perf_counter() - started) * 1000, 3),
             "latency_ms": round((time.perf_counter() - started) * 1000, 3),
