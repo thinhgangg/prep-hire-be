@@ -12,6 +12,12 @@ import httpx
 
 from app.core.config import settings
 
+_VAD_PARAMETERS = {
+    "min_speech_duration_ms": 200,
+    "min_silence_duration_ms": 400,
+    "speech_pad_ms": 200,
+}
+
 _WHISPER_HALLUCINATION_PATTERNS = [
     re.compile(r"(?:hãy|hay)\s*(?:subscribe|subcribe|đăng\s*k[ýí]\s*kênh)", re.IGNORECASE),
     re.compile(r"\b(?:subscribe|subcribe)\b.*\b(?:kênh|channel|video)\b", re.IGNORECASE),
@@ -77,13 +83,23 @@ class STTService:
         return self._model
 
     def transcribe(self, audio_path: Path, context: str = "") -> dict[str, Any]:
+        started = time.perf_counter()
         if settings.STT_REMOTE_BASE_URL:
+            if self._has_speech(audio_path) is False:
+                return {
+                    "raw_transcript": "",
+                    **self.correct_terminology(""),
+                    "no_speech": True,
+                    "segments": [],
+                    "language": settings.STT_LANGUAGE,
+                    "latency_ms": round((time.perf_counter() - started) * 1000, 3),
+                    "model": "remote-whisper",
+                }
             try:
                 return self._transcribe_remote(audio_path, context)
             except Exception:
                 pass
 
-        started = time.perf_counter()
         model = self._get_model()
         inference_started = time.perf_counter()
         segments_iter, info = model.transcribe(
@@ -92,14 +108,15 @@ class STTService:
             task="transcribe",
             beam_size=settings.STT_BEAM_SIZE,
             vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 400, "speech_pad_ms": 200},
+            vad_parameters=_VAD_PARAMETERS,
             no_speech_threshold=0.6,
             log_prob_threshold=-1.0,
             compression_ratio_threshold=2.4,
             initial_prompt=context.strip() or None,
             condition_on_previous_text=False,
         )
-        segments = [
+        no_speech = getattr(info, "duration_after_vad", None) == 0
+        segments = [] if no_speech else [
             {
                 "start": round(segment.start, 3),
                 "end": round(segment.end, 3),
@@ -117,15 +134,10 @@ class STTService:
         if hallucination_filtered:
             correction["needs_review"] = True
         correction_ms = round((time.perf_counter() - correction_started) * 1000, 3)
-        datastore_source = (
-            "supabase"
-            if settings.SUPABASE_URL
-            and (settings.SUPABASE_SERVICE_ROLE_KEY or settings.SUPABASE_ANON_KEY)
-            else "jsonl"
-        )
         return {
             "raw_transcript": raw,
             **correction,
+            "no_speech": no_speech,
             "hallucination_filtered": hallucination_filtered,
             "segments": segments,
             "language": getattr(info, "language", settings.STT_LANGUAGE),
@@ -135,6 +147,18 @@ class STTService:
             "correction_ms": correction_ms,
             "model": settings.STT_MODEL,
         }
+
+    @staticmethod
+    def _has_speech(audio_path: Path) -> bool | None:
+        try:
+            from faster_whisper.audio import decode_audio
+            from faster_whisper.vad import get_speech_timestamps
+        except ImportError:
+            # Lightweight deployments leave audio detection to the remote worker.
+            return None
+
+        audio = decode_audio(str(audio_path))
+        return bool(audio.size and get_speech_timestamps(audio, **_VAD_PARAMETERS))
 
     def _transcribe_remote(self, audio_path: Path, context: str) -> dict[str, Any]:
         started = time.perf_counter()
@@ -182,8 +206,13 @@ class STTService:
             ) from exc
 
         remote_result = remote_job.get("result") or {}
-        raw_unfiltered = str(remote_result.get("raw_transcript") or "").strip()
+        no_speech = remote_result.get("no_speech") is True
+        hallucination_filtered_by_worker = remote_result.get("hallucination_filtered") is True
+        raw_unfiltered = "" if no_speech or hallucination_filtered_by_worker else str(
+            remote_result.get("raw_transcript") or ""
+        ).strip()
         raw, hallucination_filtered = _filter_whisper_hallucination(raw_unfiltered)
+        hallucination_filtered = hallucination_filtered or hallucination_filtered_by_worker
         correction_started = time.perf_counter()
         correction = self.correct_terminology(raw)
         if hallucination_filtered:
@@ -199,8 +228,9 @@ class STTService:
             **remote_result,
             "raw_transcript": raw,
             **correction,
+            "no_speech": no_speech,
             "hallucination_filtered": hallucination_filtered,
-            "segments": [] if hallucination_filtered else remote_result.get("segments", []),
+            "segments": remote_result.get("segments", []) if raw else [],
             "correction_ms": correction_ms,
             "remote_roundtrip_ms": round((time.perf_counter() - started) * 1000, 3),
             "latency_ms": round((time.perf_counter() - started) * 1000, 3),
@@ -219,6 +249,9 @@ class STTService:
         }.get(audio_path.suffix.lower(), "application/octet-stream")
 
     def correct_terminology(self, text: str) -> dict[str, Any]:
+        if not text.strip():
+            return {"corrected_transcript": "", "edits": [], "needs_review": False}
+
         candidates: list[tuple[int, int, str, dict[str, Any]]] = []
         for pattern, canonical, item in self._get_alias_patterns():
             for match in pattern.finditer(text):
