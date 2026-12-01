@@ -8,7 +8,8 @@ from typing import Optional
 import bcrypt
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import func
+from sqlalchemy import case, func, text
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -28,6 +29,54 @@ from app.models.user import User
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/auth", tags=["Authentication"])
+
+_role_constraint_checked = False
+
+
+def _ensure_user_role_constraint(db: Session) -> None:
+    """Ensure PostgreSQL users_role_check allows 'user', 'hr', and 'admin'."""
+    global _role_constraint_checked
+    if _role_constraint_checked:
+        return
+    try:
+        bind = db.get_bind()
+        if bind is None or bind.dialect.name != "postgresql":
+            _role_constraint_checked = True
+            return
+        with db.begin_nested():
+            db.execute(text("ALTER TABLE public.users DROP CONSTRAINT IF EXISTS users_role_check"))
+            db.execute(
+                text(
+                    "ALTER TABLE public.users ADD CONSTRAINT users_role_check "
+                    "CHECK (role = ANY (ARRAY['user'::text, 'hr'::text, 'admin'::text]))"
+                )
+            )
+        _role_constraint_checked = True
+    except SQLAlchemyError as exc:
+        logger.warning("Could not verify users_role_check constraint: %s", exc)
+
+
+_active_column_checked = False
+
+
+def _ensure_user_active_column(db: Session) -> None:
+    global _active_column_checked
+    if _active_column_checked:
+        return
+    try:
+        with db.begin_nested():
+            db.execute(
+                text(
+                    "ALTER TABLE public.users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE"
+                )
+            )
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    _active_column_checked = True
 
 
 # ============================================================================
@@ -62,7 +111,11 @@ class ChangePasswordRequest(BaseModel):
 
 
 class AdminRoleUpdateRequest(BaseModel):
-    role: str = Field(..., description="CANDIDATE | RECRUITER | ADMIN")
+    role: str = Field(..., description="CANDIDATE | HR | ADMIN")
+
+
+class AdminStatusUpdateRequest(BaseModel):
+    is_active: bool
 
 
 class AdminCreateUserRequest(BaseModel):
@@ -72,6 +125,19 @@ class AdminCreateUserRequest(BaseModel):
     role: str = Field(default="CANDIDATE")
 
 
+class AdminUpdateUserRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    email: Optional[str] = None
+    phone: Optional[str] = Field(default=None, max_length=40)
+    current_role: Optional[str] = Field(default=None, max_length=120)
+    location: Optional[str] = Field(default=None, max_length=120)
+    role: Optional[str] = None
+
+
+class AdminResetPasswordRequest(BaseModel):
+    new_password: str = Field(..., min_length=6, max_length=128)
+
+
 class UserInfo(BaseModel):
     id: str
     user_id_num: int
@@ -79,6 +145,7 @@ class UserInfo(BaseModel):
     name: str
     email: str
     role: str
+    is_active: bool = True
     avatar: Optional[str] = None
     phone: Optional[str] = None
     current_role: Optional[str] = None
@@ -112,6 +179,7 @@ def _db_user_to_user_info(user: User) -> UserInfo:
         name=user.name or username,
         email=email,
         role=normalize_role_for_fe(user.role),
+        is_active=bool(getattr(user, "is_active", True)),
         avatar=user.avatar,
         phone=user.phone,
         current_role=user.current_role,
@@ -183,6 +251,7 @@ def register(payload: RegisterRequest, db: Optional[Session] = Depends(get_db)):
             detail="Không thể kết nối đến cơ sở dữ liệu.",
         )
 
+    _ensure_user_active_column(db)
     try:
         existing_user = (
             db.query(User).filter(func.lower(User.email) == email_clean).first()
@@ -210,7 +279,8 @@ def register(payload: RegisterRequest, db: Optional[Session] = Depends(get_db)):
         bcrypt.gensalt(rounds=10),
     ).decode("utf-8")
 
-    # Security: Public self-registration ALWAYS creates a standard CANDIDATE ("user")
+    # Security: Public self-registration ALWAYS creates a standard CANDIDATE ("user").
+    # HR / ADMIN accounts are provisioned exclusively by Admin.
     db_role = "user"
 
     try:
@@ -249,6 +319,7 @@ def login(payload: LoginRequest, db: Optional[Session] = Depends(get_db)):
     plain_password = payload.password
 
     if db is not None:
+        _ensure_user_active_column(db)
         try:
             candidate_emails = [identifier_lower]
             if "@" not in identifier_lower:
@@ -280,6 +351,11 @@ def login(payload: LoginRequest, db: Optional[Session] = Depends(get_db)):
                     raise HTTPException(
                         status_code=status.HTTP_401_UNAUTHORIZED,
                         detail="Mật khẩu không chính xác.",
+                    )
+                if not bool(getattr(db_user, "is_active", True)):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Tài khoản của bạn đã bị tạm khóa. Vui lòng liên hệ Quản trị viên.",
                     )
                 return _issue_login_response(_db_user_to_user_info(db_user))
         except HTTPException:
@@ -448,28 +524,54 @@ def change_password(
 def list_users(
     role: Optional[str] = Query(default=None),
     search: Optional[str] = Query(default=None),
+    sort_by: str = Query(default="newest"),
     limit: int = Query(default=100, ge=1, le=500),
-    _: AuthenticatedUser = Depends(require_roles("ADMIN", "RECRUITER")),
+    _: AuthenticatedUser = Depends(require_roles("ADMIN", "HR")),
     db: Optional[Session] = Depends(get_db),
 ):
-    """Danh sách tài khoản người dùng (chỉ Admin/Recruiter)."""
+    """Danh sách tài khoản người dùng (chỉ Admin/HR)."""
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Không thể kết nối đến cơ sở dữ liệu.",
         )
 
+    _ensure_user_active_column(db)
     query = db.query(User)
-    if role and role.strip().upper() in {"CANDIDATE", "RECRUITER", "ADMIN"}:
-        query = query.filter(func.lower(User.role) == normalize_role_for_db(role))
+    if role:
+        role_upper = role.strip().upper()
+        if role_upper == "HR":
+            query = query.filter(func.lower(User.role).in_(["hr", "recruiter"]))
+        elif role_upper in {"CANDIDATE", "ADMIN"}:
+            query = query.filter(func.lower(User.role) == normalize_role_for_db(role_upper))
     if search and search.strip():
         pattern = f"%{search.strip().lower()}%"
         query = query.filter(
-            func.lower(User.name).like(pattern) | func.lower(User.email).like(pattern)
+            func.lower(User.name).like(pattern)
+            | func.lower(User.email).like(pattern)
+            | func.lower(func.coalesce(User.phone, "")).like(pattern)
+            | func.lower(func.coalesce(User.current_role, "")).like(pattern)
         )
 
     total = query.count()
-    rows = query.order_by(User.user_id.desc()).limit(limit).all()
+    sort_key = (sort_by or "newest").strip().lower()
+    if sort_key == "oldest":
+        query = query.order_by(User.user_id.asc())
+    elif sort_key == "name_asc":
+        query = query.order_by(func.lower(User.name).asc(), User.user_id.desc())
+    elif sort_key == "name_desc":
+        query = query.order_by(func.lower(User.name).desc(), User.user_id.desc())
+    elif sort_key == "role":
+        role_rank = case(
+            (func.lower(User.role) == "admin", 0),
+            (func.lower(User.role).in_(["hr", "recruiter"]), 1),
+            else_=2,
+        )
+        query = query.order_by(role_rank.asc(), func.lower(User.name).asc())
+    else:
+        query = query.order_by(User.user_id.desc())
+
+    rows = query.limit(limit).all()
     return AdminUserListResponse(
         total=total,
         users=[_db_user_to_user_info(u) for u in rows],
@@ -491,11 +593,15 @@ def admin_create_user(
     email_clean = payload.email.strip().lower()
     if not EMAIL_REGEX.match(email_clean):
         raise HTTPException(status_code=400, detail="Địa chỉ email không đúng định dạng.")
-    if payload.role.strip().upper() not in {"CANDIDATE", "RECRUITER", "ADMIN"}:
-        raise HTTPException(status_code=400, detail="Vai trò phải là CANDIDATE, RECRUITER hoặc ADMIN.")
+    if payload.role.strip().upper() not in {"CANDIDATE", "HR", "ADMIN"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Vai trò phải là CANDIDATE, HR hoặc ADMIN.",
+        )
     if db.query(User).filter(func.lower(User.email) == email_clean).first():
         raise HTTPException(status_code=400, detail="Email này đã tồn tại.")
 
+    _ensure_user_role_constraint(db)
     hashed = bcrypt.hashpw(
         payload.password.encode("utf-8"), bcrypt.gensalt(rounds=10)
     ).decode("utf-8")
@@ -507,9 +613,16 @@ def admin_create_user(
         created_at=datetime.now(timezone.utc),
         updated_at=datetime.now(timezone.utc),
     )
-    db.add(new_user)
-    db.commit()
-    db.refresh(new_user)
+    try:
+        db.add(new_user)
+        db.commit()
+        db.refresh(new_user)
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail="Không thể tạo tài khoản do trùng lặp hoặc ràng buộc dữ liệu.",
+        ) from exc
     return _db_user_to_user_info(new_user)
 
 
@@ -527,7 +640,7 @@ def admin_update_user_role(
             detail="Không thể kết nối đến cơ sở dữ liệu.",
         )
     desired_role = payload.role.strip().upper()
-    if desired_role not in {"CANDIDATE", "RECRUITER", "ADMIN"}:
+    if desired_role not in {"CANDIDATE", "HR", "ADMIN"}:
         raise HTTPException(status_code=400, detail="Vai trò không hợp lệ.")
     if user_id == current_admin.user_id_num and desired_role != "ADMIN":
         raise HTTPException(
@@ -535,12 +648,297 @@ def admin_update_user_role(
             detail="Không thể tự hạ quyền ADMIN của chính bạn.",
         )
 
+    _ensure_user_role_constraint(db)
     target = db.query(User).filter(User.user_id == user_id).first()
     if not target:
         raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
 
     target.role = normalize_role_for_db(desired_role)
     target.updated_at = datetime.now(timezone.utc)
+    try:
+        db.commit()
+        db.refresh(target)
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail="Không thể cập nhật vai trò do ràng buộc cơ sở dữ liệu.",
+        ) from exc
+    return _db_user_to_user_info(target)
+
+
+@router.patch("/users/{user_id}/status", response_model=UserInfo)
+def admin_update_user_status(
+    user_id: int,
+    payload: AdminStatusUpdateRequest,
+    current_admin: AuthenticatedUser = Depends(require_roles("ADMIN")),
+    db: Optional[Session] = Depends(get_db),
+):
+    """Khóa hoặc mở khóa tài khoản người dùng (chỉ ADMIN)."""
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Không thể kết nối đến cơ sở dữ liệu.",
+        )
+    if user_id == current_admin.user_id_num and not payload.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không thể tự khóa tài khoản Quản trị viên đang đăng nhập.",
+        )
+
+    _ensure_user_active_column(db)
+    target = db.query(User).filter(User.user_id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
+
+    target.is_active = bool(payload.is_active)
+    target.updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(target)
     return _db_user_to_user_info(target)
+
+
+@router.put("/users/{user_id}", response_model=UserInfo)
+def admin_update_user(
+    user_id: int,
+    payload: AdminUpdateUserRequest,
+    current_admin: AuthenticatedUser = Depends(require_roles("ADMIN")),
+    db: Optional[Session] = Depends(get_db),
+):
+    """Chỉnh sửa thông tin tài khoản người dùng (chỉ ADMIN)."""
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Không thể kết nối đến cơ sở dữ liệu.",
+        )
+
+    target = db.query(User).filter(User.user_id == user_id).first()
+    if not target:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy người dùng.",
+        )
+
+    if payload.name is not None and payload.name.strip():
+        target.name = payload.name.strip()
+    if payload.phone is not None:
+        target.phone = payload.phone.strip() or None
+    if payload.current_role is not None:
+        target.current_role = payload.current_role.strip() or None
+    if payload.location is not None:
+        target.location = payload.location.strip() or None
+
+    if payload.email is not None and payload.email.strip():
+        new_email = payload.email.strip().lower()
+        if new_email != (target.email or "").lower():
+            if not EMAIL_REGEX.match(new_email):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Địa chỉ email mới không đúng định dạng.",
+                )
+            dup = (
+                db.query(User)
+                .filter(
+                    (func.lower(User.email) == new_email)
+                    & (User.user_id != target.user_id)
+                )
+                .first()
+            )
+            if dup:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Email này đã được sử dụng bởi tài khoản khác.",
+                )
+            target.email = new_email
+
+    if payload.role is not None and payload.role.strip():
+        desired_role = payload.role.strip().upper()
+        if desired_role not in {"CANDIDATE", "HR", "ADMIN"}:
+            raise HTTPException(status_code=400, detail="Vai trò không hợp lệ.")
+        if user_id == current_admin.user_id_num and desired_role != "ADMIN":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không thể tự hạ quyền ADMIN của chính bạn.",
+            )
+        _ensure_user_role_constraint(db)
+        target.role = normalize_role_for_db(desired_role)
+
+    target.updated_at = datetime.now(timezone.utc)
+    try:
+        db.commit()
+        db.refresh(target)
+    except IntegrityError as exc:
+        db.rollback()
+        err_msg = str(exc).lower()
+        if "phone" in err_msg:
+            detail = "Số điện thoại này đã được sử dụng bởi tài khoản khác."
+        elif "email" in err_msg:
+            detail = "Email này đã được sử dụng bởi tài khoản khác."
+        else:
+            detail = "Không thể lưu thông tin do ràng buộc dữ liệu."
+        raise HTTPException(status_code=400, detail=detail) from exc
+    return _db_user_to_user_info(target)
+
+
+@router.post("/users/{user_id}/reset-password")
+def admin_reset_user_password(
+    user_id: int,
+    payload: AdminResetPasswordRequest,
+    _: AuthenticatedUser = Depends(require_roles("ADMIN")),
+    db: Optional[Session] = Depends(get_db),
+):
+    """Cấp lại mật khẩu mới cho tài khoản người dùng (chỉ ADMIN)."""
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Không thể kết nối đến cơ sở dữ liệu.",
+        )
+
+    target = db.query(User).filter(User.user_id == user_id).first()
+    if not target:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy người dùng.",
+        )
+
+    target.password = bcrypt.hashpw(
+        payload.new_password.encode("utf-8"),
+        bcrypt.gensalt(rounds=10),
+    ).decode("utf-8")
+    target.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    return {
+        "status": "ok",
+        "user_id": user_id,
+        "message": f"Đã cấp lại mật khẩu cho {target.email}.",
+    }
+
+
+@router.delete("/users/{user_id}")
+def admin_delete_user(
+    user_id: int,
+    current_admin: AuthenticatedUser = Depends(require_roles("ADMIN")),
+    db: Optional[Session] = Depends(get_db),
+):
+    """Xóa vĩnh viễn tài khoản người dùng và dữ liệu phụ thuộc (chỉ ADMIN)."""
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Không thể kết nối đến cơ sở dữ liệu.",
+        )
+    if user_id == current_admin.user_id_num:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không thể tự xóa tài khoản ADMIN đang đăng nhập.",
+        )
+
+    target = db.query(User).filter(User.user_id == user_id).first()
+    if not target:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy người dùng.",
+        )
+
+    # Clear dependent records in safe nested savepoints (handles both PostgreSQL FKs & SQLite tests)
+    cleanup_statements = [
+        "UPDATE public.users SET base_cv_id = NULL WHERE user_id = :uid",
+        "DELETE FROM public.cv_skills WHERE analysis_id IN (SELECT analysis_id FROM public.cv_analysis_results WHERE user_id = :uid OR cv_id IN (SELECT cv_id FROM public.cvs WHERE user_user_id = :uid))",
+        "DELETE FROM public.skill_gaps WHERE analysis_id IN (SELECT analysis_id FROM public.cv_analysis_results WHERE user_id = :uid OR cv_id IN (SELECT cv_id FROM public.cvs WHERE user_user_id = :uid))",
+        "DELETE FROM public.cv_analysis_results WHERE user_id = :uid OR cv_id IN (SELECT cv_id FROM public.cvs WHERE user_user_id = :uid)",
+        "DELETE FROM public.roadmap_items WHERE roadmap_roadmap_id IN (SELECT roadmap_id FROM public.roadmaps WHERE user_user_id = :uid)",
+        "DELETE FROM public.roadmaps WHERE user_user_id = :uid",
+        "DELETE FROM public.search_profiles WHERE user_user_id = :uid",
+        "UPDATE public.interview_sessions SET user_id = NULL WHERE user_id = :uid",
+        "DELETE FROM public.cvs WHERE user_user_id = :uid",
+        "DELETE FROM user_notifications WHERE user_id = :uid",
+    ]
+
+    try:
+        for stmt in cleanup_statements:
+            try:
+                with db.begin_nested():
+                    db.execute(text(stmt), {"uid": user_id})
+            except SQLAlchemyError:
+                pass
+
+        db.delete(target)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.error("Failed to delete user %s: %s", user_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Không thể xóa tài khoản do ràng buộc dữ liệu.",
+        ) from exc
+
+    return {"status": "deleted", "user_id": user_id}
+
+
+@router.get("/system-health")
+async def get_system_health(
+    _: AuthenticatedUser = Depends(require_roles("ADMIN")),
+    db: Optional[Session] = Depends(get_db),
+):
+    """Kiểm tra trạng thái hệ thống, DB, AI service, STT và TTS (chỉ ADMIN)."""
+    import time
+    from pathlib import Path
+    import httpx
+    from app.services.stt_service import stt_service
+
+    db_status = {"status": "down", "latency_ms": None, "users": {"total": 0, "admin": 0, "hr": 0, "candidate": 0}}
+    if db is not None:
+        t0 = time.perf_counter()
+        try:
+            db.execute(text("SELECT 1"))
+            rows = db.query(User.role, func.count(User.user_id)).group_by(User.role).all()
+            counts = {"admin": 0, "hr": 0, "candidate": 0}
+            for raw_role, cnt in rows:
+                norm = normalize_role_for_fe(raw_role)
+                if norm == "ADMIN":
+                    counts["admin"] += cnt
+                elif norm == "HR":
+                    counts["hr"] += cnt
+                else:
+                    counts["candidate"] += cnt
+            counts["total"] = sum(counts.values())
+            db_status = {
+                "status": "ok",
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                "users": counts,
+            }
+        except Exception as exc:
+            db_status["error"] = str(exc)
+
+    ai_url = (settings.AI_SERVICE_URL or "").rstrip("/")
+    ai_status: dict = {"status": "down", "url": ai_url, "latency_ms": None}
+    if ai_url:
+        t1 = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(f"{ai_url}/health")
+            ai_status["latency_ms"] = round((time.perf_counter() - t1) * 1000, 1)
+            ai_status["http_status"] = resp.status_code
+            ai_status["status"] = "ok" if resp.status_code < 400 else "degraded"
+        except Exception as exc:
+            ai_status["error"] = str(exc)
+
+    tts_cache_dir = Path("data/tts_cache")
+    tts_files = len(list(tts_cache_dir.glob("*"))) if tts_cache_dir.exists() else 0
+
+    return {
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "env": settings.APP_ENV,
+        "backend": {"status": "ok"},
+        "database": db_status,
+        "ai_service": ai_status,
+        "stt": {
+            "status": "ok",
+            "model_loaded": getattr(stt_service, "_model", None) is not None,
+            "model_size": getattr(stt_service, "model_size", "unknown"),
+            "device": getattr(stt_service, "device", "cpu"),
+        },
+        "tts": {
+            "status": "ok",
+            "cached_clips": tts_files,
+        },
+    }

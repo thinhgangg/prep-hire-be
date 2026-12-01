@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from app.core.config import settings
 from app.core.security import AuthenticatedUser, get_current_user_dep, rate_limit
+from app.services.evidence_storage import evidence_storage
 
 router = APIRouter(tags=["AI Service Proxy"])
 
@@ -33,7 +34,7 @@ def _get_proxy_client() -> httpx.AsyncClient:
     global _shared_client
     if _shared_client is None or _shared_client.is_closed:
         _shared_client = httpx.AsyncClient(
-            timeout=60.0,
+            timeout=120.0,
             limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
         )
     return _shared_client
@@ -46,8 +47,9 @@ async def close_proxy_client() -> None:
     _shared_client = None
 
 
-_STAFF_ROLES = {"ADMIN", "RECRUITER"}
+_STAFF_ROLES = {"ADMIN", "HR"}
 _USER_SESSIONS_RE = re.compile(r"^users/(\d+)/sessions/?$")
+_DELETE_SESSION_RE = re.compile(r"^sessions/([^/]+)/?$")
 _STAFF_ONLY_INTERVIEW_PATHS = (
     re.compile(r"^sessions/?$"),
     re.compile(r"^sessions/[^/]+/expert-annotations/?$"),
@@ -158,7 +160,12 @@ async def proxy_interview(
 ):
     _enforce_interview_rbac(path, request.method, current_user)
     ai_url = f"{settings.AI_SERVICE_URL.rstrip('/')}/api/v1/interview/{path}"
-    return await _forward(ai_url, request, current_user)
+    response = await _forward(ai_url, request, current_user)
+    if request.method.upper() == "DELETE" and 200 <= response.status_code < 300:
+        m = _DELETE_SESSION_RE.match(path.strip("/"))
+        if m:
+            evidence_storage.delete_session_video(m.group(1))
+    return response
 
 
 @router.api_route(

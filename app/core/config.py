@@ -41,6 +41,11 @@ class Settings(BaseSettings):
     SUPABASE_SERVICE_ROLE_KEY: str = ""
     DATABASE_URL: str = ""
 
+    # Video Evidence Storage (Supabase Storage Private Bucket — swappable to Cloudflare R2)
+    EVIDENCE_STORAGE_BUCKET: str = "interview-evidence"
+    EVIDENCE_MAX_UPLOAD_MB: int = 48
+    EVIDENCE_SIGNED_URL_TTL_SECONDS: int = 3600
+
     # JWT & Inter-service Authentication
     JWT_SECRET: str = "dev-insecure-jwt-secret-change-in-env"
     JWT_ALGORITHM: str = "HS256"

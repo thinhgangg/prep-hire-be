@@ -91,12 +91,18 @@ def list_notifications(
                 user_id=current_user.user_id_num,
                 title="Chào mừng đến với PrepHire AI",
                 message=(
-                    "Hệ thống đã sẵn sàng. Bạn có thể quản lý phiên phỏng vấn, shortlist ứng viên và quản trị vị trí tuyển dụng."
-                    if current_user.role in {"ADMIN", "RECRUITER"}
+                    "Hệ thống đã sẵn sàng. Bạn có thể đăng tin tuyển dụng, quản lý phiên phỏng vấn và xem báo cáo ứng viên."
+                    if current_user.role in {"ADMIN", "HR"}
                     else "Hãy tải CV lên và bắt đầu phiên phỏng vấn thử AI để nhận phân tích năng lực chi tiết."
                 ),
                 category="system",
-                link="/admin/dashboard" if current_user.role in {"ADMIN", "RECRUITER"} else "/app/interviews/new",
+                link=(
+                    "/hr/dashboard"
+                    if current_user.role == "HR"
+                    else "/admin/dashboard"
+                    if current_user.role == "ADMIN"
+                    else "/app/interviews/new"
+                ),
                 is_read=False,
                 created_at=datetime.now(timezone.utc),
             )
@@ -134,7 +140,7 @@ def create_notification(
     _ensure_notifications_table()
     target_uid = (
         payload.user_id
-        if (payload.user_id is not None and current_user.role in {"ADMIN", "RECRUITER"})
+        if (payload.user_id is not None and current_user.role in {"ADMIN", "HR"})
         else current_user.user_id_num
     )
     row = UserNotification(

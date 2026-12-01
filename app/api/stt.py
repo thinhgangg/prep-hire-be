@@ -197,7 +197,7 @@ def get_job(
         if job is None:
             raise HTTPException(status_code=404, detail="Không tìm thấy STT job")
         if (
-            current_user.role.upper() not in {"ADMIN", "RECRUITER"}
+            current_user.role.upper() not in {"ADMIN", "HR"}
             and job.get("owner_id") != current_user.user_id_num
         ):
             raise HTTPException(

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from sqlalchemy import Column, Integer, String, DateTime, Text, Float
+from sqlalchemy import Boolean, Column, Integer, String, DateTime, Text, Float
 from app.core.database import Base
 
 
@@ -14,6 +14,7 @@ class User(Base):
     password = Column(String, nullable=True)
     name = Column(String, nullable=False)
     role = Column(Text, nullable=False, default="user")
+    is_active = Column(Boolean, nullable=False, default=True)
     avatar = Column(String, nullable=True)
     google_id = Column(String, nullable=True)
     base_cv_id = Column(Integer, nullable=True)

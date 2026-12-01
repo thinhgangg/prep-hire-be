@@ -18,6 +18,7 @@ from app.api.ai_proxy import router as ai_proxy_router, close_proxy_client
 from app.api.tts import router as tts_router
 from app.api.auth import router as auth_router
 from app.api.notifications import router as notifications_router
+from app.api.evidence import router as evidence_router
 from app.services.stt_service import stt_service
 
 
@@ -60,6 +61,7 @@ app.add_middleware(
 
 app.include_router(auth_router)
 app.include_router(notifications_router)
+app.include_router(evidence_router)
 app.include_router(stt_router)
 app.include_router(ai_proxy_router)
 app.include_router(tts_router)

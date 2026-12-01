@@ -39,26 +39,26 @@ class AuthenticatedUser:
 
 
 def normalize_role_for_fe(db_role: Optional[str]) -> str:
-    """Convert database role (user, admin, recruiter) to frontend role."""
+    """Convert database role (user, admin, hr, legacy recruiter) to frontend role."""
     if not db_role:
         return "CANDIDATE"
     r = db_role.strip().lower()
     if r == "admin":
         return "ADMIN"
-    if r == "recruiter":
-        return "RECRUITER"
+    if r in {"hr", "recruiter"}:
+        return "HR"
     return "CANDIDATE"
 
 
 def normalize_role_for_db(fe_role: Optional[str]) -> str:
-    """Convert frontend role to database role."""
+    """Convert frontend role (CANDIDATE, HR, ADMIN) to database role."""
     if not fe_role:
         return "user"
     r = fe_role.strip().lower()
     if r == "admin":
         return "admin"
-    if r == "recruiter":
-        return "recruiter"
+    if r in {"hr", "recruiter"}:
+        return "hr"
     return "user"
 
 
