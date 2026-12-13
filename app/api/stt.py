@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
 from app.core.security import (
@@ -29,6 +30,37 @@ _executor_lock = threading.Lock()
 _executor: ThreadPoolExecutor | None = None
 
 _ALLOWED_AUDIO_EXTENSIONS = {".webm", ".ogg", ".wav", ".mp3", ".m4a", ".mp4", ".flac"}
+_MAX_IN_MEMORY_JOBS = 1_000
+_STUCK_JOB_MAX_AGE_SECONDS = 3600.0
+_UPLOAD_CHUNK_SIZE = 512 * 1024  # 512 KB
+
+
+def _resolve_upload_dir() -> Path:
+    upload_dir = Path(settings.STT_UPLOAD_DIR)
+    if not upload_dir.is_absolute():
+        upload_dir = Path(__file__).resolve().parents[2] / upload_dir
+    return upload_dir
+
+
+def cleanup_orphan_stt_uploads(max_age_seconds: float = 3600.0) -> int:
+    """Remove leftover temp audio files from previous runs/crashes."""
+    if not settings.STT_CLEANUP_AUDIO:
+        return 0
+    upload_dir = _resolve_upload_dir()
+    if not upload_dir.exists():
+        return 0
+    cutoff = time.time() - max_age_seconds
+    removed = 0
+    for path in upload_dir.iterdir():
+        if not path.is_file():
+            continue
+        try:
+            if path.stat().st_mtime <= cutoff:
+                path.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def _get_executor() -> ThreadPoolExecutor:
@@ -58,24 +90,39 @@ def _public_job(job: dict[str, Any]) -> dict[str, Any]:
     return {
         key: value
         for key, value in job.items()
-        if key not in {"audio_path", "_expires_at", "owner_id"}
+        if key not in {"audio_path", "_expires_at", "_created_mono", "owner_id"}
     }
 
 
 def _prune_expired_jobs() -> int:
-    """Evict expired finished jobs from RAM to prevent unbounded memory growth."""
+    """Evict expired finished jobs and stale stuck jobs from RAM."""
     now_mono = time.monotonic()
     removed = 0
     with _jobs_lock:
         expired_ids = [
             jid
             for jid, j in _jobs.items()
-            if j.get("status") in {"completed", "failed"}
-            and float(j.get("_expires_at") or 0) <= now_mono
+            if (
+                j.get("status") in {"completed", "failed"}
+                and float(j.get("_expires_at") or 0) <= now_mono
+            )
+            or (
+                now_mono - float(j.get("_created_mono") or now_mono)
+                > _STUCK_JOB_MAX_AGE_SECONDS
+            )
         ]
         for jid in expired_ids:
             _jobs.pop(jid, None)
             removed += 1
+        if len(_jobs) > _MAX_IN_MEMORY_JOBS:
+            overflow = len(_jobs) - _MAX_IN_MEMORY_JOBS
+            oldest = sorted(
+                _jobs.items(),
+                key=lambda kv: float(kv[1].get("_created_mono") or 0),
+            )[:overflow]
+            for jid, _ in oldest:
+                _jobs.pop(jid, None)
+                removed += 1
     return removed
 
 
@@ -118,16 +165,40 @@ def _run_job(job_id: str) -> None:
             _expires_at=time.monotonic() + ttl_seconds,
         )
     except Exception as exc:
+        logger.error("STT job %s failed: %s", job_id, exc)
         _update(
             job_id,
             status="failed",
             stage="failed",
-            error=str(exc),
+            error="Không thể xử lý nhận dạng giọng nói. Vui lòng thử lại.",
             progress=100,
             _expires_at=time.monotonic() + ttl_seconds,
         )
     finally:
         _safe_remove_audio(audio_path_str)
+
+
+async def _stream_audio_to_disk(upload: UploadFile, target_path: Path, max_bytes: int) -> int:
+    """Stream audio upload directly to disk in chunks with strict size enforcement."""
+    total = 0
+    try:
+        await run_in_threadpool(target_path.parent.mkdir, parents=True, exist_ok=True)
+        with target_path.open("wb") as out:
+            while True:
+                chunk = await upload.read(_UPLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Audio vượt quá {settings.STT_MAX_UPLOAD_MB} MB",
+                    )
+                await run_in_threadpool(out.write, chunk)
+    except Exception:
+        target_path.unlink(missing_ok=True)
+        raise
+    return total
 
 
 @router.post(
@@ -137,32 +208,24 @@ def _run_job(job_id: str) -> None:
 )
 async def create_job(
     audio: UploadFile = File(...),
-    interview_id: str = Form("session"),
-    question_id: str = Form("question-04"),
-    context: str = Form(""),
+    interview_id: str = Form("session", max_length=120),
+    question_id: str = Form("question-04", max_length=120),
+    context: str = Form("", max_length=4000),
     current_user: AuthenticatedUser = Depends(get_current_user_dep),
 ) -> dict[str, Any]:
     _prune_expired_jobs()
-    content = await audio.read()
-    max_bytes = settings.STT_MAX_UPLOAD_MB * 1024 * 1024
-    if not content:
-        raise HTTPException(status_code=400, detail="Tệp audio rỗng")
-    if len(content) > max_bytes:
-        raise HTTPException(
-            status_code=413,
-            detail=f"Audio vượt quá {settings.STT_MAX_UPLOAD_MB} MB",
-        )
+    max_bytes = max(1, int(settings.STT_MAX_UPLOAD_MB)) * 1024 * 1024
 
     job_id = uuid.uuid4().hex
     raw_suffix = Path(audio.filename or "answer.webm").suffix.lower() or ".webm"
     suffix = raw_suffix if raw_suffix in _ALLOWED_AUDIO_EXTENSIONS else ".webm"
 
-    upload_dir = Path(settings.STT_UPLOAD_DIR)
-    if not upload_dir.is_absolute():
-        upload_dir = Path(__file__).resolve().parents[2] / upload_dir
-    upload_dir.mkdir(parents=True, exist_ok=True)
+    upload_dir = _resolve_upload_dir()
     audio_path = upload_dir / f"{job_id}{suffix}"
-    audio_path.write_bytes(content)
+    size_bytes = await _stream_audio_to_disk(audio, audio_path, max_bytes)
+    if size_bytes == 0:
+        audio_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Tệp audio rỗng")
 
     job = {
         "id": job_id,
@@ -179,6 +242,7 @@ async def create_job(
         "result": None,
         "error": None,
         "_expires_at": None,
+        "_created_mono": time.monotonic(),
     }
     with _jobs_lock:
         _jobs[job_id] = job
@@ -186,7 +250,10 @@ async def create_job(
     return _public_job(job)
 
 
-@router.get("/jobs/{job_id}")
+@router.get(
+    "/jobs/{job_id}",
+    dependencies=[Depends(rate_limit("stt_poll", settings.RATE_LIMIT_API_PER_MIN * 3))],
+)
 def get_job(
     job_id: str,
     current_user: AuthenticatedUser = Depends(get_current_user_dep),

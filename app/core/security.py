@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import secrets
@@ -62,14 +63,27 @@ def normalize_role_for_db(fe_role: Optional[str]) -> str:
     return "user"
 
 
+def password_fingerprint(password_hash: Optional[str]) -> str:
+    """Short non-reversible fingerprint of stored password hash for instant token invalidation."""
+    if not password_hash:
+        return ""
+    return hashlib.sha256(password_hash.encode("utf-8")).hexdigest()[:16]
+
+
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
-    """Create a signed JWT access token with expiration."""
+    """Create a signed JWT access token with expiration and unique token ID."""
     to_encode = data.copy()
     expire_minutes = getattr(settings, "ACCESS_TOKEN_EXPIRE_MINUTES", 1440)
-    expire = datetime.now(timezone.utc) + (
-        expires_delta or timedelta(minutes=expire_minutes)
+    now = datetime.now(timezone.utc)
+    expire = now + (expires_delta or timedelta(minutes=expire_minutes))
+    to_encode.update(
+        {
+            "exp": expire,
+            "iat": now,
+            "jti": secrets.token_urlsafe(16),
+            "typ": "access",
+        }
     )
-    to_encode.update({"exp": expire, "iat": datetime.now(timezone.utc)})
     return jwt.encode(
         to_encode,
         settings.JWT_SECRET,
@@ -100,10 +114,11 @@ def decode_access_token(token: str) -> dict:
             detail="Mock token không còn được hỗ trợ. Vui lòng đăng nhập lại.",
         )
     try:
-        return jwt.decode(
+        payload = jwt.decode(
             token,
             settings.JWT_SECRET,
             algorithms=[settings.JWT_ALGORITHM],
+            options={"require": ["exp", "sub"]},
         )
     except jwt.ExpiredSignatureError as exc:
         raise HTTPException(
@@ -116,6 +131,13 @@ def decode_access_token(token: str) -> dict:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token xác thực không hợp lệ.",
         ) from exc
+
+    if payload.get("typ") == "refresh":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Không thể sử dụng refresh token để truy cập API.",
+        )
+    return payload
 
 
 def _db_user_to_authenticated_user(user: User) -> AuthenticatedUser:
@@ -139,49 +161,62 @@ def get_current_user_dep(
     authorization: Optional[str] = Header(None),
     db: Optional[Session] = Depends(get_db),
 ) -> AuthenticatedUser:
-    """Authenticate caller from Bearer JWT and load latest user profile from DB."""
+    """Authenticate caller from Bearer JWT and load authoritative active user state from DB."""
     token = extract_bearer_token(authorization)
     payload = decode_access_token(token)
 
     user_id_str = str(payload.get("sub") or "").strip()
     email = (payload.get("email") or "").strip()
 
-    if db is not None:
-        db_user = None
-        try:
-            if email:
-                db_user = (
-                    db.query(User)
-                    .filter(func.lower(User.email) == email.lower())
-                    .first()
-                )
-            if not db_user and user_id_str.isdigit() and int(user_id_str) > 0:
-                db_user = (
-                    db.query(User)
-                    .filter(User.user_id == int(user_id_str))
-                    .first()
-                )
-        except Exception as exc:
-            logger.warning("DB lookup during token auth failed: %s", exc)
-            db_user = None
-        if db_user:
-            return _db_user_to_authenticated_user(db_user)
-
-    if email or user_id_str:
-        num = int(user_id_str) if user_id_str.isdigit() else 0
-        return AuthenticatedUser(
-            id=str(payload.get("id") or f"user-{num:03d}"),
-            user_id_num=num,
-            username=(email.split("@")[0] if "@" in email else str(payload.get("username") or "user")),
-            name=str(payload.get("name") or "Người dùng"),
-            email=email,
-            role=normalize_role_for_fe(payload.get("role")),
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Hệ thống cơ sở dữ liệu chưa sẵn sàng để xác thực.",
         )
 
-    raise HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Token không chứa thông tin người dùng hợp lệ.",
-    )
+    db_user = None
+    try:
+        # Always prefer immutable user_id (`sub`) over mutable email to prevent identity confusion.
+        if user_id_str.isdigit() and int(user_id_str) > 0:
+            db_user = (
+                db.query(User)
+                .filter(User.user_id == int(user_id_str))
+                .first()
+            )
+        elif email:
+            db_user = (
+                db.query(User)
+                .filter(func.lower(User.email) == email.lower())
+                .first()
+            )
+    except Exception as exc:
+        logger.error("DB lookup during token auth failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Không thể xác thực tài khoản do lỗi kết nối cơ sở dữ liệu.",
+        ) from exc
+
+    if db_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Tài khoản không tồn tại hoặc phiên đăng nhập không còn hợp lệ.",
+        )
+
+    if getattr(db_user, "is_active", True) is False:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tài khoản đã bị khóa. Vui lòng liên hệ quản trị viên.",
+        )
+
+    token_pwd_fp = payload.get("pwd_fp")
+    if token_pwd_fp and db_user.password:
+        if not secrets.compare_digest(str(token_pwd_fp), password_fingerprint(db_user.password)):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Mật khẩu tài khoản đã thay đổi. Vui lòng đăng nhập lại.",
+            )
+
+    return _db_user_to_authenticated_user(db_user)
 
 
 def require_roles(*allowed_roles: str) -> Callable:
@@ -219,15 +254,32 @@ def require_user_or_internal_service(
 
 
 class SlidingWindowRateLimiter:
-    """Thread-safe in-memory sliding-window rate limiter."""
+    """Thread-safe bounded in-memory sliding-window rate limiter with stale-key eviction."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_keys: int = 10_000) -> None:
         self._buckets: dict[str, deque[float]] = {}
+        self._last_seen: dict[str, float] = {}
+        self._max_keys = max_keys
+        self._op_count = 0
         self._lock = threading.Lock()
 
     def reset(self) -> None:
         with self._lock:
             self._buckets.clear()
+            self._last_seen.clear()
+            self._op_count = 0
+
+    def _evict_stale_locked(self, now: float, max_idle_seconds: float) -> None:
+        stale = [k for k, ts in self._last_seen.items() if now - ts > max_idle_seconds]
+        for k in stale:
+            self._buckets.pop(k, None)
+            self._last_seen.pop(k, None)
+        if len(self._buckets) > self._max_keys:
+            overflow = len(self._buckets) - self._max_keys
+            oldest_keys = sorted(self._last_seen.items(), key=lambda kv: kv[1])[:overflow]
+            for k, _ in oldest_keys:
+                self._buckets.pop(k, None)
+                self._last_seen.pop(k, None)
 
     def check(self, key: str, limit: int, window_seconds: int = 60) -> tuple[bool, int]:
         if limit <= 0:
@@ -235,9 +287,17 @@ class SlidingWindowRateLimiter:
         now = time.monotonic()
         cutoff = now - window_seconds
         with self._lock:
-            dq = self._buckets.setdefault(key, deque())
+            self._op_count += 1
+            if self._op_count % 256 == 0 or len(self._buckets) >= self._max_keys:
+                self._evict_stale_locked(now, max(float(window_seconds) * 2.0, 300.0))
+
+            dq = self._buckets.get(key)
+            if dq is None:
+                dq = deque()
+                self._buckets[key] = dq
             while dq and dq[0] <= cutoff:
                 dq.popleft()
+            self._last_seen[key] = now
             if len(dq) >= limit:
                 retry_after = max(1, int(window_seconds - (now - dq[0])))
                 return False, retry_after
@@ -248,13 +308,31 @@ class SlidingWindowRateLimiter:
 rate_limiter = SlidingWindowRateLimiter()
 
 
+def get_client_ip(request: Request) -> str:
+    """Resolve client IP safely, trusting X-Forwarded-For only from configured trusted proxies."""
+    client_host = request.client.host if request.client and request.client.host else "unknown"
+    trusted_raw = (getattr(settings, "TRUSTED_PROXIES", "") or "").strip()
+    if not trusted_raw:
+        return client_host
+    trusted_set = {p.strip() for p in trusted_raw.split(",") if p.strip()}
+    if "*" not in trusted_set and client_host not in trusted_set:
+        return client_host
+    xff = request.headers.get("x-forwarded-for", "")
+    hops = [h.strip() for h in xff.split(",") if h.strip()]
+    if not hops:
+        return client_host
+    # Pick rightmost non-trusted hop so spoofed leftmost entries cannot bypass limits.
+    for hop in reversed(hops):
+        if hop not in trusted_set:
+            return hop
+    return hops[0]
+
+
 def rate_limit(bucket: str, max_requests: int, window_seconds: int = 60) -> Callable:
     def _dep(request: Request) -> None:
         if not settings.RATE_LIMIT_ENABLED:
             return
-        client_host = request.client.host if request.client else "unknown"
-        forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-        ip = forwarded or client_host
+        ip = get_client_ip(request)
         allowed, retry_after = rate_limiter.check(
             f"{bucket}:{ip}",
             limit=max_requests,

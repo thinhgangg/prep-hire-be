@@ -12,7 +12,18 @@ _INSECURE_JWT_PLACEHOLDERS = {
     "change-me",
     "secret",
     "dev-insecure-jwt-secret-change-in-env",
+    "replace-with-strong-random-64-char-secret",
+    "replace_me_access_secret",
 }
+
+_INSECURE_INTERNAL_PLACEHOLDERS = {
+    "",
+    "change-me",
+    "secret",
+    "replace-with-shared-internal-service-secret",
+}
+
+_PRODUCTION_ENVS = {"production", "prod", "staging"}
 
 
 class Settings(BaseSettings):
@@ -44,18 +55,31 @@ class Settings(BaseSettings):
     # Video Evidence Storage (Supabase Storage Private Bucket — swappable to Cloudflare R2)
     EVIDENCE_STORAGE_BUCKET: str = "interview-evidence"
     EVIDENCE_MAX_UPLOAD_MB: int = 48
+    EVIDENCE_MAX_CLIP_MB: int = 8
+    EVIDENCE_MAX_CLIPS_PER_SESSION: int = 12
+    EVIDENCE_MAX_THUMBNAIL_KB: int = 250
     EVIDENCE_SIGNED_URL_TTL_SECONDS: int = 3600
 
     # JWT & Inter-service Authentication
     JWT_SECRET: str = "dev-insecure-jwt-secret-change-in-env"
     JWT_ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    REFRESH_COOKIE_NAME: str = "prephire_refresh_token"
+    REFRESH_COOKIE_PATH: str = "/api/v1/auth"
+    REFRESH_COOKIE_SECURE: bool = False
     INTERNAL_SERVICE_SECRET: str = ""
+
+    # Proxy & Security
+    TRUSTED_PROXIES: str = ""
+    ENABLE_API_DOCS: bool = True
 
     # Rate limiting
     RATE_LIMIT_ENABLED: bool = True
     RATE_LIMIT_AUTH_PER_MIN: int = 20
     RATE_LIMIT_API_PER_MIN: int = 120
+    RATE_LIMIT_LOGIN_FAIL_MAX: int = 10
+    RATE_LIMIT_LOGIN_FAIL_WINDOW_SECONDS: int = 900
 
     # Speech-to-text
     STT_MODEL: str = "small"
@@ -71,21 +95,36 @@ class Settings(BaseSettings):
     STT_JOB_TTL_SECONDS: int = 1800
     STT_CLEANUP_AUDIO: bool = True
     STT_REMOTE_BASE_URL: str = ""
+    STT_REMOTE_AUTH_TOKEN: str = ""
     STT_REMOTE_TIMEOUT_SECONDS: int = 180
     STT_REMOTE_POLL_INTERVAL_SECONDS: float = 0.25
     STT_DATASTORE_CACHE_SECONDS: int = 300
 
+    @property
+    def is_production(self) -> bool:
+        return self.APP_ENV.strip().lower() in _PRODUCTION_ENVS
+
     def validate_production_security(self) -> None:
-        is_prod = self.APP_ENV.strip().lower() == "production"
-        if self.JWT_SECRET.strip() in _INSECURE_JWT_PLACEHOLDERS:
-            msg = "JWT_SECRET is using a weak/placeholder value. Set a strong secret in .env."
+        is_prod = self.is_production
+        jwt_secret = self.JWT_SECRET.strip()
+        if jwt_secret in _INSECURE_JWT_PLACEHOLDERS or (is_prod and len(jwt_secret) < 32):
+            msg = "JWT_SECRET is using a weak/placeholder value (<32 chars). Set a strong secret in .env."
             if is_prod:
                 raise RuntimeError(msg)
             logger.warning(msg)
         if is_prod and not self.DATABASE_URL.strip():
             raise RuntimeError("DATABASE_URL must be configured in production.")
-        if is_prod and not self.INTERNAL_SERVICE_SECRET.strip():
-            raise RuntimeError("INTERNAL_SERVICE_SECRET must be configured in production.")
+        internal_secret = self.INTERNAL_SERVICE_SECRET.strip()
+        if is_prod and (
+            internal_secret in _INSECURE_INTERNAL_PLACEHOLDERS
+            or len(internal_secret) < 24
+        ):
+            raise RuntimeError(
+                "INTERNAL_SERVICE_SECRET must be a strong secret (>=24 chars) in production."
+            )
+        origins = [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+        if is_prod and ("*" in origins or not origins):
+            raise RuntimeError("CORS_ORIGINS cannot be empty or '*' in production.")
 
 
 @lru_cache()

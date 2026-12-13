@@ -16,6 +16,7 @@ from app.core.database import Base, get_db
 from app.core.security import create_access_token, rate_limiter
 from app.main import app
 from app.models.notification import UserNotification
+from app.models.refresh_token import RefreshToken
 from app.models.user import User
 
 
@@ -30,6 +31,20 @@ def client(tmp_path: Path):
     )
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     Base.metadata.create_all(bind=engine)
+
+    # Seed authoritative test Admin user (user_id=9001) so strict DB-backed JWT auth passes
+    with TestingSessionLocal() as seed_db:
+        seed_db.add(
+            User(
+                user_id=9001,
+                email="admin@prephire.vn",
+                password=None,
+                name="Admin User",
+                role="admin",
+                is_active=True,
+            )
+        )
+        seed_db.commit()
 
     def override_get_db():
         db = TestingSessionLocal()
@@ -546,7 +561,10 @@ def test_video_evidence_upload_and_signed_url(client):
         patch("app.api.evidence._verify_session_access", side_effect=_ok_access),
         patch("app.api.evidence.evidence_storage.is_configured", return_value=True),
         patch("app.api.evidence.evidence_storage.upload_video", return_value=fake_upload),
-        patch("app.api.evidence.evidence_storage.get_session_video", return_value=fake_upload),
+        patch(
+            "app.api.evidence.evidence_storage.get_session_video",
+            side_effect=[None, fake_upload, fake_upload],
+        ),
     ):
         up = test_client.post(
             "/api/v1/evidence/sessions/sess-1/video",
@@ -564,5 +582,490 @@ def test_video_evidence_upload_and_signed_url(client):
         assert fetched.status_code == 200
         assert fetched.json()["has_video"] is True
         assert fetched.json()["storage_path"] == "sessions/sess-1/recording.webm"
+
+        # Candidate cannot overwrite already-recorded video (409) or delete it (403)
+        dup_up = test_client.post(
+            "/api/v1/evidence/sessions/sess-1/video",
+            headers=headers,
+            data={"duration_sec": "10.0"},
+            files={"video": ("recording.webm", io.BytesIO(b"\x1a\x45\xdf\xa3" + b"0" * 124), "video/webm")},
+        )
+        assert dup_up.status_code == 409
+        del_resp = test_client.delete("/api/v1/evidence/sessions/sess-1/video", headers=headers)
+        assert del_resp.status_code == 403
+
+
+def test_deactivated_and_deleted_users_lose_jwt_access_immediately(client):
+    test_client, _ = client
+    reg = test_client.post(
+        "/api/v1/auth/register",
+        json={"email": "revoke.me@prephire.vn", "password": "password123", "name": "Revoke Me"},
+    )
+    assert reg.status_code == 201
+    uid = reg.json()["user"]["user_id_num"]
+    user_headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+    admin_headers = {"Authorization": f"Bearer {_make_admin_token()}"}
+
+    assert test_client.get("/api/v1/auth/me", headers=user_headers).status_code == 200
+
+    # Lock account -> active JWT immediately blocked with 403
+    lock = test_client.patch(
+        f"/api/v1/auth/users/{uid}/status",
+        headers=admin_headers,
+        json={"is_active": False},
+    )
+    assert lock.status_code == 200
+    assert test_client.get("/api/v1/auth/me", headers=user_headers).status_code == 403
+
+    # Unlock, then delete account -> active JWT immediately blocked with 401
+    assert (
+        test_client.delete(f"/api/v1/auth/users/{uid}", headers=admin_headers).status_code
+        == 200
+    )
+    assert test_client.get("/api/v1/auth/me", headers=user_headers).status_code == 401
+
+
+def test_password_change_revokes_previous_jwt(client):
+    test_client, _ = client
+    reg = test_client.post(
+        "/api/v1/auth/register",
+        json={"email": "pw.revoke@prephire.vn", "password": "oldpassword1", "name": "PW User"},
+    )
+    assert reg.status_code == 201
+    old_headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+    chg = test_client.post(
+        "/api/v1/auth/change-password",
+        headers=old_headers,
+        json={"current_password": "oldpassword1", "new_password": "newpassword2"},
+    )
+    assert chg.status_code == 200
+    # Old JWT issued before password change must now be rejected
+    assert test_client.get("/api/v1/auth/me", headers=old_headers).status_code == 401
+
+
+def test_ai_proxy_blocks_path_traversal_and_model_status_for_candidates(client):
+    test_client, _ = client
+    reg = test_client.post(
+        "/api/v1/auth/register",
+        json={"email": "trav@prephire.vn", "password": "password123", "name": "Trav"},
+    )
+    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+    assert (
+        test_client.get("/api/v1/interview/%2e%2e/jobs/", headers=headers).status_code
+        == 400
+    )
+    assert (
+        test_client.get("/api/v1/interview/realtime-models/status", headers=headers).status_code
+        == 403
+    )
+
+
+def test_evidence_rejects_invalid_magic_bytes_and_bad_session_id(client):
+    test_client, _ = client
+    reg = test_client.post(
+        "/api/v1/auth/register",
+        json={"email": "magic@prephire.vn", "password": "password123", "name": "Magic"},
+    )
+    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+    async def _ok_access(*args, **kwargs):
+        return {"user_id": reg.json()["user"]["user_id_num"]}
+
+    with (
+        patch("app.api.evidence._verify_session_access", side_effect=_ok_access),
+        patch("app.api.evidence.evidence_storage.is_configured", return_value=True),
+        patch("app.api.evidence.evidence_storage.get_session_video", return_value=None),
+    ):
+        bad_magic = test_client.post(
+            "/api/v1/evidence/sessions/sess-valid-1/video",
+            headers=headers,
+            files={"video": ("fake.webm", io.BytesIO(b"NOT_A_VIDEO_FILE_AT_ALL"), "video/webm")},
+        )
+        assert bad_magic.status_code == 400
+
+    bad_id = test_client.get("/api/v1/evidence/sessions/..%2fadmin/video", headers=headers)
+    assert bad_id.status_code in {400, 404}
+
+
+def test_rate_limiter_ignores_spoofed_xff_when_no_trusted_proxies(client):
+    test_client, _ = client
+    old_limit = settings.RATE_LIMIT_LOGIN_FAIL_MAX
+    settings.RATE_LIMIT_LOGIN_FAIL_MAX = 2
+    rate_limiter.reset()
+    try:
+        for i in range(2):
+            r = test_client.post(
+                "/api/v1/auth/login",
+                headers={"X-Forwarded-For": f"198.51.100.{i + 1}"},
+                json={"username": "nobody@prephire.vn", "password": "wrong"},
+            )
+            assert r.status_code == 401
+        blocked = test_client.post(
+            "/api/v1/auth/login",
+            headers={"X-Forwarded-For": "203.0.113.99"},
+            json={"username": "nobody@prephire.vn", "password": "wrong"},
+        )
+        assert blocked.status_code == 429
+    finally:
+        settings.RATE_LIMIT_LOGIN_FAIL_MAX = old_limit
+        rate_limiter.reset()
+
+
+def test_refresh_token_rotation_cookie_and_reuse_detection(client):
+    test_client, _ = client
+    reg = test_client.post(
+        "/api/v1/auth/register",
+        json={"email": "rot@prephire.vn", "password": "password123", "name": "Rot User"},
+    )
+    assert reg.status_code == 201, reg.text
+    body1 = reg.json()
+    refresh_1 = body1["refresh_token"]
+    assert refresh_1
+    assert settings.REFRESH_COOKIE_NAME in reg.cookies
+
+    # Refresh token must NOT be accepted as a Bearer access token
+    as_access = test_client.get(
+        "/api/v1/auth/me", headers={"Authorization": f"Bearer {refresh_1}"}
+    )
+    assert as_access.status_code == 401
+
+    # Rotate via HttpOnly cookie (no body needed)
+    rot1 = test_client.post("/api/v1/auth/refresh")
+    assert rot1.status_code == 200, rot1.text
+    body2 = rot1.json()
+    refresh_2 = body2["refresh_token"]
+    assert refresh_2 and refresh_2 != refresh_1
+    assert (
+        test_client.get(
+            "/api/v1/auth/me",
+            headers={"Authorization": f"Bearer {body2['access_token']}"},
+        ).status_code
+        == 200
+    )
+
+    # Reuse / Replay attack: presenting already-rotated refresh_1 must fail (401)
+    # AND revoke the entire token family, invalidating refresh_2 as well.
+    test_client.cookies.clear()
+    replay = test_client.post("/api/v1/auth/refresh", json={"refresh_token": refresh_1})
+    assert replay.status_code == 401
+
+    victim_next = test_client.post(
+        "/api/v1/auth/refresh", json={"refresh_token": refresh_2}
+    )
+    assert victim_next.status_code == 401
+
+
+def test_logout_and_logout_all_revoke_refresh_tokens(client):
+    test_client, _ = client
+    reg = test_client.post(
+        "/api/v1/auth/register",
+        json={"email": "multi@prephire.vn", "password": "password123", "name": "Multi"},
+    )
+    assert reg.status_code == 201
+    dev1_refresh = reg.json()["refresh_token"]
+
+    # Second device login creates a separate rotation family
+    test_client.cookies.clear()
+    dev2 = test_client.post(
+        "/api/v1/auth/login",
+        json={"username": "multi@prephire.vn", "password": "password123"},
+    )
+    assert dev2.status_code == 200
+    dev2_access = dev2.json()["access_token"]
+    dev2_refresh = dev2.json()["refresh_token"]
+
+    # Logout device 1 -> dev1 refresh revoked, dev2 still works
+    test_client.cookies.clear()
+    lo1 = test_client.post("/api/v1/auth/logout", json={"refresh_token": dev1_refresh})
+    assert lo1.status_code == 200
+    assert (
+        test_client.post(
+            "/api/v1/auth/refresh", json={"refresh_token": dev1_refresh}
+        ).status_code
+        == 401
+    )
+
+    # Logout-all using device 2 -> revokes dev2 as well
+    lo_all = test_client.post(
+        "/api/v1/auth/logout-all",
+        headers={"Authorization": f"Bearer {dev2_access}"},
+    )
+    assert lo_all.status_code == 200
+    assert lo_all.json()["revoked"] >= 1
+    assert (
+        test_client.post(
+            "/api/v1/auth/refresh", json={"refresh_token": dev2_refresh}
+        ).status_code
+        == 401
+    )
+
+
+def test_password_change_revokes_old_refresh_and_returns_fresh_tokens(client):
+    test_client, _ = client
+    reg = test_client.post(
+        "/api/v1/auth/register",
+        json={"email": "pwrot@prephire.vn", "password": "oldpassword1", "name": "PW Rot"},
+    )
+    assert reg.status_code == 201
+    old_access = reg.json()["access_token"]
+    old_refresh = reg.json()["refresh_token"]
+
+    chg = test_client.post(
+        "/api/v1/auth/change-password",
+        headers={"Authorization": f"Bearer {old_access}"},
+        json={"current_password": "oldpassword1", "new_password": "newpassword2"},
+    )
+    assert chg.status_code == 200
+    chg_body = chg.json()
+    assert chg_body["access_token"]
+    assert chg_body["refresh_token"]
+
+    # Old refresh token revoked
+    test_client.cookies.clear()
+    assert (
+        test_client.post(
+            "/api/v1/auth/refresh", json={"refresh_token": old_refresh}
+        ).status_code
+        == 401
+    )
+    # Fresh access & refresh tokens from change-password work cleanly
+    assert (
+        test_client.get(
+            "/api/v1/auth/me",
+            headers={"Authorization": f"Bearer {chg_body['access_token']}"},
+        ).status_code
+        == 200
+    )
+    assert (
+        test_client.post(
+            "/api/v1/auth/refresh", json={"refresh_token": chg_body["refresh_token"]}
+        ).status_code
+        == 200
+    )
+
+
+def test_violation_clip_upload_list_and_legacy_compat(client):
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.evidence_storage import EvidenceStorageService, evidence_storage
+
+    test_client, db_session_factory = client
+
+    reg = test_client.post(
+        "/api/v1/auth/register",
+        json={"email": "clipuser@prephire.vn", "password": "password123", "name": "Clip Cand"},
+    )
+    assert reg.status_code == 201
+    cand_token = reg.json()["access_token"]
+    cand_uid = reg.json()["user"]["user_id_num"]
+    cand_headers = {"Authorization": f"Bearer {cand_token}"}
+
+    # Seed an HR user to test HR write protection
+    with db_session_factory() as db:
+        hr_user = User(
+            user_id=9100,
+            email="hrclip@prephire.vn",
+            password=None,
+            name="HR Clip",
+            role="hr",
+            is_active=True,
+        )
+        db.add(hr_user)
+        db.commit()
+    hr_token = create_access_token(
+        {
+            "sub": "9100",
+            "id": "hr-9100",
+            "user_id_num": 9100,
+            "email": "hrclip@prephire.vn",
+            "role": "HR",
+            "name": "HR Clip",
+        }
+    )
+    hr_headers = {"Authorization": f"Bearer {hr_token}"}
+
+    # In-memory fake bucket backing evidence_storage
+    stored_objects: dict[str, tuple[bytes, str]] = {}
+
+    class _FakeBucket:
+        def upload(self, path: str, file: bytes, file_options: dict):
+            stored_objects[path] = (file, file_options.get("content-type", "application/octet-stream"))
+            return {"Key": path}
+
+        def create_signed_url(self, path: str, ttl: int):
+            if path not in stored_objects:
+                return {}
+            return {"signedURL": f"https://storage.local/signed/{path}?ttl={ttl}"}
+
+        def list(self, path: str = ""):
+            prefix = f"{path.rstrip('/')}/"
+            seen_folders: set[str] = set()
+            entries = []
+            for key, (blob, mime) in stored_objects.items():
+                if not key.startswith(prefix):
+                    continue
+                rest = key[len(prefix):]
+                if "/" in rest:
+                    folder = rest.split("/", 1)[0]
+                    if folder not in seen_folders:
+                        seen_folders.add(folder)
+                        entries.append({"name": folder, "id": None, "metadata": None})
+                else:
+                    entries.append(
+                        {
+                            "name": rest,
+                            "id": f"id-{rest}",
+                            "metadata": {"size": len(blob), "mimetype": mime},
+                        }
+                    )
+            return entries
+
+        def remove(self, paths: list[str]):
+            for p in paths:
+                stored_objects.pop(p, None)
+            return []
+
+    class _FakeStorage:
+        def list_buckets(self):
+            b = MagicMock()
+            b.name = "interview-evidence"
+            return [b]
+
+        def update_bucket(self, *args, **kwargs):
+            return {}
+
+        def from_(self, _bucket: str):
+            return _FakeBucket()
+
+    fake_client = MagicMock()
+    fake_client.storage = _FakeStorage()
+
+    webm_bytes = b"\x1a\x45\xdf\xa3" + b"\x00" * 64
+    jpeg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+
+    verify_mock = AsyncMock(return_value={"session_id": "sess_clip_01", "user_id": cand_uid})
+
+    with (
+        patch("app.api.evidence._verify_session_access", verify_mock),
+        patch.object(evidence_storage, "is_configured", return_value=True),
+        patch.object(evidence_storage, "_get_client", return_value=fake_client),
+    ):
+        evidence_storage._bucket_ready = True
+
+        # 1. Invalid clip_id rejected
+        bad_id = test_client.post(
+            "/api/v1/evidence/sessions/sess_clip_01/clips/x",
+            headers=cand_headers,
+            files={"clip": ("x.webm", io.BytesIO(webm_bytes), "video/webm")},
+        )
+        assert bad_id.status_code == 400
+
+        # 2. Invalid video magic bytes rejected
+        bad_magic = test_client.post(
+            "/api/v1/evidence/sessions/sess_clip_01/clips/ev_01_10s",
+            headers=cand_headers,
+            files={"clip": ("ev_01_10s.webm", io.BytesIO(b"not-a-webm-file-1234"), "video/webm")},
+        )
+        assert bad_magic.status_code == 400
+
+        # 3. Invalid thumbnail magic bytes rejected
+        bad_thumb = test_client.post(
+            "/api/v1/evidence/sessions/sess_clip_01/clips/ev_01_10s",
+            headers=cand_headers,
+            files={
+                "clip": ("ev_01_10s.webm", io.BytesIO(webm_bytes), "video/webm"),
+                "thumbnail": ("ev_01_10s.jpg", io.BytesIO(b"fake-image-payload"), "image/jpeg"),
+            },
+        )
+        assert bad_thumb.status_code == 400
+
+        # 4. HR cannot upload/overwrite candidate clips
+        hr_upload = test_client.post(
+            "/api/v1/evidence/sessions/sess_clip_01/clips/ev_01_10s",
+            headers=hr_headers,
+            files={"clip": ("ev_01_10s.webm", io.BytesIO(webm_bytes), "video/webm")},
+        )
+        assert hr_upload.status_code == 403
+
+        # 5. Candidate uploads valid clip + tiny JPEG preview thumbnail
+        ok = test_client.post(
+            "/api/v1/evidence/sessions/sess_clip_01/clips/ev_01_10s",
+            headers=cand_headers,
+            data={"duration_sec": "12.4"},
+            files={
+                "clip": ("ev_01_10s.webm", io.BytesIO(webm_bytes), "video/webm"),
+                "thumbnail": ("ev_01_10s.jpg", io.BytesIO(jpeg_bytes), "image/jpeg"),
+            },
+        )
+        assert ok.status_code == 200, ok.text
+        up_body = ok.json()
+        assert up_body["clip_id"] == "ev_01_10s"
+        assert up_body["clip_path"] == "sessions/sess_clip_01/clips/ev_01_10s.webm"
+        assert up_body["thumbnail_path"] == "sessions/sess_clip_01/thumbnails/ev_01_10s.jpg"
+        assert up_body["signed_url"]
+        assert up_body["thumbnail_signed_url"]
+
+        # 6. Duplicate clip_id overwrite blocked for non-admin candidate
+        dup = test_client.post(
+            "/api/v1/evidence/sessions/sess_clip_01/clips/ev_01_10s",
+            headers=cand_headers,
+            files={"clip": ("ev_01_10s.webm", io.BytesIO(webm_bytes), "video/webm")},
+        )
+        assert dup.status_code == 409
+
+        # 7. GET /video returns has_video=False (ignoring 'clips'/'thumbnails' subfolders!) and includes clips
+        get_vid = test_client.get(
+            "/api/v1/evidence/sessions/sess_clip_01/video",
+            headers=hr_headers,
+        )
+        assert get_vid.status_code == 200, get_vid.text
+        vid_body = get_vid.json()
+        assert vid_body["has_video"] is False
+        assert vid_body["has_clips"] is True
+        assert len(vid_body["clips"]) == 1
+        assert vid_body["clips"][0]["clip_id"] == "ev_01_10s"
+        assert vid_body["clips"][0]["thumbnail_signed_url"]
+
+        # 8. GET /clips returns clip list cleanly
+        get_clips = test_client.get(
+            "/api/v1/evidence/sessions/sess_clip_01/clips",
+            headers=hr_headers,
+        )
+        assert get_clips.status_code == 200
+        assert get_clips.json()["has_clips"] is True
+        assert len(get_clips.json()["clips"]) == 1
+
+        # 9. Admin delete removes clips + thumbnails cleanly
+        admin_headers = {"Authorization": f"Bearer {_make_admin_token()}"}
+        del_res = test_client.delete(
+            "/api/v1/evidence/sessions/sess_clip_01/video",
+            headers=admin_headers,
+        )
+        assert del_res.status_code == 200
+        assert del_res.json()["status"] == "deleted"
+        assert stored_objects == {}
+        assert EvidenceStorageService.sanitize_clip_id("ev_01_10s") == "ev_01_10s"
+
+
+def test_cors_preflight_allows_stt_ngrok_header(client):
+    test_client, _ = client
+    for path, method, req_headers in (
+        ("/health", "GET", "ngrok-skip-browser-warning"),
+        ("/api/v1/stt/jobs", "POST", "authorization, ngrok-skip-browser-warning"),
+    ):
+        resp = test_client.options(
+            path,
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": method,
+                "Access-Control-Request-Headers": req_headers,
+            },
+        )
+        assert resp.status_code == 200, f"{path} preflight failed: {resp.status_code} {resp.text}"
+        assert resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+
+
 
 

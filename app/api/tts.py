@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
@@ -13,6 +15,8 @@ from app.core.security import (
     require_user_or_internal_service,
 )
 from app.services.tts_service import tts_service
+
+logger = logging.getLogger(__name__)
 
 
 router = APIRouter(prefix="/api/v1/tts", tags=["Text to Speech"])
@@ -48,7 +52,8 @@ async def synthesize_speech(
     try:
         wav_bytes, cached = await run_in_threadpool(tts_service.synthesize, text)
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"KorvaTTS không thể tạo âm thanh: {exc}") from exc
+        logger.error("KorvaTTS synthesis failed: %s", exc)
+        raise HTTPException(status_code=503, detail="Dịch vụ tổng hợp giọng nói tạm thời không khả dụng.") from exc
     return Response(
         content=wav_bytes,
         media_type="audio/wav",
@@ -60,13 +65,22 @@ async def synthesize_speech(
     )
 
 
-@router.post("/prewarm", status_code=status.HTTP_202_ACCEPTED)
+@router.post(
+    "/prewarm",
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(rate_limit("tts_prewarm", settings.RATE_LIMIT_AUTH_PER_MIN))],
+)
 def prewarm_speech(
     payload: SpeechRequest,
     background_tasks: BackgroundTasks,
-    _: AuthenticatedUser | None = Depends(require_user_or_internal_service),
+    caller: AuthenticatedUser | None = Depends(require_user_or_internal_service),
 ) -> dict[str, object]:
     """Start synthesis as soon as AI selects a question, without blocking AI."""
+    if caller is not None and caller.role.upper() not in {"ADMIN", "HR"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Không có quyền kích hoạt prewarm âm thanh.",
+        )
     text = tts_service.normalize_text(payload.text)
     if not text:
         raise HTTPException(status_code=400, detail="Nội dung cần đọc không được để trống")
