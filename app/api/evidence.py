@@ -174,7 +174,7 @@ async def upload_violation_evidence_clip(
     if not evidence_storage.is_configured():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Supabase Storage chưa được cấu hình trên máy chủ.",
+            detail="Dịch vụ lưu trữ bằng chứng tạm thời chưa sẵn sàng.",
         )
 
     role = current_user.role.upper()
@@ -238,7 +238,7 @@ async def upload_violation_evidence_clip(
             else:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Ảnh thumbnail preview không đúng định dạng JPEG/PNG/WebP.",
+                    detail="Ảnh xem trước không đúng định dạng JPEG, PNG hoặc WebP.",
                 )
 
     try:
@@ -312,7 +312,7 @@ async def upload_session_evidence_video(
     if not evidence_storage.is_configured():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Supabase Storage chưa được cấu hình trên máy chủ.",
+            detail="Dịch vụ lưu trữ bằng chứng tạm thời chưa sẵn sàng.",
         )
 
     role = current_user.role.upper()

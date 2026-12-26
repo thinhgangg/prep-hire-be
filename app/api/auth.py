@@ -48,6 +48,7 @@ router = APIRouter(prefix="/api/v1/auth", tags=["Authentication"])
 
 _BCRYPT_MAX_BYTES = 72
 _BCRYPT_ROUNDS = 12
+_SERVICE_UNAVAILABLE_DETAIL = "Hệ thống đang tạm gián đoạn. Vui lòng thử lại sau ít phút."
 
 
 def _hash_password(plain_password: str) -> str:
@@ -55,7 +56,7 @@ def _hash_password(plain_password: str) -> str:
     if len(raw) > _BCRYPT_MAX_BYTES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Mật khẩu vượt quá độ dài tối đa 72 byte.",
+            detail="Mật khẩu quá dài. Vui lòng nhập tối đa 72 ký tự.",
         )
     return bcrypt.hashpw(raw, bcrypt.gensalt(rounds=_BCRYPT_ROUNDS)).decode("utf-8")
 
@@ -88,7 +89,7 @@ def _validate_safe_avatar_url(avatar: Optional[str]) -> Optional[str]:
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="URL ảnh đại diện phải sử dụng giao thức http/https hoặc đường dẫn tương đối.",
+            detail="Đường dẫn ảnh đại diện không hợp lệ.",
         )
     return cleaned
 
@@ -337,7 +338,7 @@ def register(
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Không thể kết nối đến cơ sở dữ liệu.",
+            detail=_SERVICE_UNAVAILABLE_DETAIL,
         )
 
     try:
@@ -355,7 +356,7 @@ def register(
         logger.error("DB query failed during register: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Lỗi kết nối cơ sở dữ liệu khi kiểm tra tài khoản.",
+            detail=_SERVICE_UNAVAILABLE_DETAIL,
         ) from exc
 
     display_name = (payload.name or "").strip()
@@ -427,7 +428,7 @@ def login(
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Không thể kết nối đến cơ sở dữ liệu.",
+            detail=_SERVICE_UNAVAILABLE_DETAIL,
         )
 
     try:
@@ -470,7 +471,7 @@ def login(
         logger.error("DB query failed during login: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Hệ thống xác thực tạm thời gián đoạn. Vui lòng thử lại sau.",
+            detail=_SERVICE_UNAVAILABLE_DETAIL,
         ) from exc
 
     if settings.RATE_LIMIT_ENABLED:
@@ -507,7 +508,7 @@ def refresh_session(
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Không thể kết nối đến cơ sở dữ liệu.",
+            detail=_SERVICE_UNAVAILABLE_DETAIL,
         )
 
     raw_token = _extract_refresh_token(request, payload)
@@ -515,7 +516,7 @@ def refresh_session(
         clear_refresh_cookie(response)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Thiếu refresh token. Vui lòng đăng nhập lại.",
+            detail="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
         )
 
     try:
@@ -579,7 +580,7 @@ def logout_all_sessions(
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Không thể kết nối đến cơ sở dữ liệu.",
+            detail=_SERVICE_UNAVAILABLE_DETAIL,
         )
     revoked = revoke_all_user_tokens(db, current_user.user_id_num, commit=True)
     clear_refresh_cookie(response)
@@ -612,14 +613,14 @@ def update_profile(
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Không thể kết nối đến cơ sở dữ liệu.",
+            detail=_SERVICE_UNAVAILABLE_DETAIL,
         )
 
     db_user = _lookup_db_user_for_actor(db, current_user)
     if not db_user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Không tìm thấy tài khoản trong cơ sở dữ liệu.",
+            detail="Không tìm thấy thông tin tài khoản.",
         )
 
     if payload.name is not None and payload.name.strip():
@@ -671,7 +672,7 @@ def update_profile(
         logger.error("Commit failed on profile update: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Không thể lưu thông tin vào cơ sở dữ liệu.",
+            detail="Không thể lưu thông tin lúc này. Vui lòng thử lại sau.",
         ) from exc
 
     return _db_user_to_user_info(db_user)
@@ -692,14 +693,14 @@ def change_password(
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Không thể kết nối đến cơ sở dữ liệu.",
+            detail=_SERVICE_UNAVAILABLE_DETAIL,
         )
 
     db_user = _lookup_db_user_for_actor(db, current_user)
     if not db_user or not db_user.password:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Không tìm thấy tài khoản mật khẩu hợp lệ.",
+            detail="Không tìm thấy thông tin tài khoản.",
         )
 
     if not _verify_password(payload.current_password, db_user.password):
@@ -755,7 +756,7 @@ def list_users(
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Không thể kết nối đến cơ sở dữ liệu.",
+            detail=_SERVICE_UNAVAILABLE_DETAIL,
         )
 
     query = db.query(User)
@@ -811,7 +812,7 @@ def admin_create_user(
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Không thể kết nối đến cơ sở dữ liệu.",
+            detail=_SERVICE_UNAVAILABLE_DETAIL,
         )
     email_clean = payload.email.strip().lower()
     if not EMAIL_REGEX.match(email_clean):
@@ -819,7 +820,7 @@ def admin_create_user(
     if payload.role.strip().upper() not in {"CANDIDATE", "HR", "ADMIN"}:
         raise HTTPException(
             status_code=400,
-            detail="Vai trò phải là CANDIDATE, HR hoặc ADMIN.",
+            detail="Vai trò không hợp lệ. Vui lòng chọn Ứng viên, Nhà tuyển dụng hoặc Quản trị viên.",
         )
     if db.query(User).filter(func.lower(User.email) == email_clean).first():
         raise HTTPException(status_code=400, detail="Email này đã tồn tại.")
@@ -841,7 +842,7 @@ def admin_create_user(
         db.rollback()
         raise HTTPException(
             status_code=400,
-            detail="Không thể tạo tài khoản do trùng lặp hoặc ràng buộc dữ liệu.",
+            detail="Không thể tạo tài khoản do thông tin bị trùng lặp hoặc không hợp lệ.",
         ) from exc
     return _db_user_to_user_info(new_user)
 
@@ -857,7 +858,7 @@ def admin_update_user_role(
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Không thể kết nối đến cơ sở dữ liệu.",
+            detail=_SERVICE_UNAVAILABLE_DETAIL,
         )
     desired_role = payload.role.strip().upper()
     if desired_role not in {"CANDIDATE", "HR", "ADMIN"}:
@@ -865,7 +866,7 @@ def admin_update_user_role(
     if user_id == current_admin.user_id_num and desired_role != "ADMIN":
         raise HTTPException(
             status_code=400,
-            detail="Không thể tự hạ quyền ADMIN của chính bạn.",
+            detail="Không thể tự hạ quyền Quản trị viên của chính bạn.",
         )
 
     target = db.query(User).filter(User.user_id == user_id).first()
@@ -881,7 +882,7 @@ def admin_update_user_role(
         db.rollback()
         raise HTTPException(
             status_code=400,
-            detail="Không thể cập nhật vai trò do ràng buộc cơ sở dữ liệu.",
+            detail="Không thể cập nhật vai trò lúc này. Vui lòng thử lại sau.",
         ) from exc
     return _db_user_to_user_info(target)
 
@@ -897,7 +898,7 @@ def admin_update_user_status(
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Không thể kết nối đến cơ sở dữ liệu.",
+            detail=_SERVICE_UNAVAILABLE_DETAIL,
         )
     if user_id == current_admin.user_id_num and not payload.is_active:
         raise HTTPException(
@@ -937,7 +938,7 @@ def admin_update_user(
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Không thể kết nối đến cơ sở dữ liệu.",
+            detail=_SERVICE_UNAVAILABLE_DETAIL,
         )
 
     target = db.query(User).filter(User.user_id == user_id).first()
@@ -986,7 +987,7 @@ def admin_update_user(
         if user_id == current_admin.user_id_num and desired_role != "ADMIN":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Không thể tự hạ quyền ADMIN của chính bạn.",
+                detail="Không thể tự hạ quyền Quản trị viên của chính bạn.",
             )
         target.role = normalize_role_for_db(desired_role)
 
@@ -1002,7 +1003,7 @@ def admin_update_user(
         elif "email" in err_msg:
             detail = "Email này đã được sử dụng bởi tài khoản khác."
         else:
-            detail = "Không thể lưu thông tin do ràng buộc dữ liệu."
+            detail = "Không thể lưu thông tin do thông tin bị trùng lặp hoặc không hợp lệ."
         raise HTTPException(status_code=400, detail=detail) from exc
     return _db_user_to_user_info(target)
 
@@ -1018,7 +1019,7 @@ def admin_reset_user_password(
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Không thể kết nối đến cơ sở dữ liệu.",
+            detail=_SERVICE_UNAVAILABLE_DETAIL,
         )
 
     target = db.query(User).filter(User.user_id == user_id).first()
@@ -1057,12 +1058,12 @@ def admin_delete_user(
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Không thể kết nối đến cơ sở dữ liệu.",
+            detail=_SERVICE_UNAVAILABLE_DETAIL,
         )
     if user_id == current_admin.user_id_num:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Không thể tự xóa tài khoản ADMIN đang đăng nhập.",
+            detail="Không thể tự xóa tài khoản Quản trị viên đang đăng nhập.",
         )
 
     target = db.query(User).filter(User.user_id == user_id).first()
@@ -1104,7 +1105,7 @@ def admin_delete_user(
         logger.error("Failed to delete user %s: %s", user_id, exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Không thể xóa tài khoản do ràng buộc dữ liệu.",
+            detail="Không thể xóa tài khoản vì vẫn còn dữ liệu liên kết.",
         ) from exc
 
     return {"status": "deleted", "user_id": user_id}

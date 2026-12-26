@@ -80,18 +80,18 @@ def _decode_refresh_jwt(raw_token: str) -> dict:
     except jwt.ExpiredSignatureError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh token đã hết hạn. Vui lòng đăng nhập lại.",
+            detail="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
         ) from exc
     except jwt.InvalidTokenError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh token không hợp lệ.",
+            detail="Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.",
         ) from exc
 
     if payload.get("typ") != "refresh":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Loại token không hợp lệ cho thao tác làm mới phiên.",
+            detail="Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.",
         )
     return payload
 
@@ -195,7 +195,7 @@ def rotate_refresh_token(
     if not sub.isdigit():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh token không chứa định danh hợp lệ.",
+            detail="Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.",
         )
     token_uid = int(sub)
     token_hash = _hash_token(raw_token)
@@ -208,7 +208,7 @@ def rotate_refresh_token(
     if record is None or record.user_id != token_uid:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Phiên làm mới không tồn tại hoặc đã bị thu hồi.",
+            detail="Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.",
         )
 
     now = datetime.now(timezone.utc)
@@ -225,7 +225,7 @@ def rotate_refresh_token(
         revoke_family(db, record.family_id, commit=True)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Phát hiện sử dụng lại refresh token đã thu hồi. Toàn bộ phiên đã bị đăng xuất để bảo mật.",
+            detail="Phát hiện phiên đăng nhập bất thường. Toàn bộ thiết bị đã được đăng xuất để bảo mật, vui lòng đăng nhập lại.",
         )
 
     if _as_utc(record.expires_at) <= now:
@@ -233,7 +233,7 @@ def rotate_refresh_token(
         db.commit()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh token đã hết hạn. Vui lòng đăng nhập lại.",
+            detail="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
         )
 
     db_user = db.query(User).filter(User.user_id == record.user_id).first()

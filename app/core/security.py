@@ -95,13 +95,13 @@ def extract_bearer_token(authorization: Optional[str]) -> str:
     if not authorization:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Yêu cầu đăng nhập (thiếu Header Authorization).",
+            detail="Vui lòng đăng nhập để tiếp tục.",
         )
     parts = authorization.strip().split(" ", 1)
     if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Định dạng Authorization Bearer token không hợp lệ.",
+            detail="Phiên đăng nhập không hợp lệ. Vui lòng đăng nhập lại.",
         )
     return parts[1].strip()
 
@@ -111,7 +111,7 @@ def decode_access_token(token: str) -> dict:
     if token.startswith("mock-token-"):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Mock token không còn được hỗ trợ. Vui lòng đăng nhập lại.",
+            detail="Phiên đăng nhập không còn hợp lệ. Vui lòng đăng nhập lại.",
         )
     try:
         payload = jwt.decode(
@@ -129,13 +129,13 @@ def decode_access_token(token: str) -> dict:
         logger.warning("Invalid JWT token: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token xác thực không hợp lệ.",
+            detail="Phiên đăng nhập không hợp lệ. Vui lòng đăng nhập lại.",
         ) from exc
 
     if payload.get("typ") == "refresh":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Không thể sử dụng refresh token để truy cập API.",
+            detail="Phiên đăng nhập không hợp lệ. Vui lòng đăng nhập lại.",
         )
     return payload
 
@@ -171,7 +171,7 @@ def get_current_user_dep(
     if db is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Hệ thống cơ sở dữ liệu chưa sẵn sàng để xác thực.",
+            detail="Hệ thống đang tạm gián đoạn. Vui lòng thử lại sau ít phút.",
         )
 
     db_user = None
@@ -193,7 +193,7 @@ def get_current_user_dep(
         logger.error("DB lookup during token auth failed: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Không thể xác thực tài khoản do lỗi kết nối cơ sở dữ liệu.",
+            detail="Hệ thống đang tạm gián đoạn. Vui lòng thử lại sau ít phút.",
         ) from exc
 
     if db_user is None:
@@ -205,7 +205,7 @@ def get_current_user_dep(
     if getattr(db_user, "is_active", True) is False:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Tài khoản đã bị khóa. Vui lòng liên hệ quản trị viên.",
+            detail="Tài khoản đã bị khóa. Vui lòng liên hệ Quản trị viên.",
         )
 
     token_pwd_fp = payload.get("pwd_fp")

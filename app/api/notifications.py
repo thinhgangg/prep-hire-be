@@ -136,7 +136,7 @@ def list_notifications(
     db: Optional[Session] = Depends(get_db),
 ):
     if db is None:
-        raise HTTPException(status_code=503, detail="Database unavailable")
+        raise HTTPException(status_code=503, detail="Hệ thống đang tạm gián đoạn. Vui lòng thử lại sau ít phút.")
     _ensure_notifications_table()
     try:
         query = db.query(UserNotification).filter(
@@ -183,7 +183,7 @@ def create_notification(
     db: Optional[Session] = Depends(get_db),
 ):
     if db is None:
-        raise HTTPException(status_code=503, detail="Database unavailable")
+        raise HTTPException(status_code=503, detail="Hệ thống đang tạm gián đoạn. Vui lòng thử lại sau ít phút.")
     _ensure_notifications_table()
     safe_link = _validate_notification_link(payload.link)
     target_uid = (
@@ -222,7 +222,7 @@ def mark_notification_read(
     db: Optional[Session] = Depends(get_db),
 ):
     if db is None:
-        raise HTTPException(status_code=503, detail="Database unavailable")
+        raise HTTPException(status_code=503, detail="Hệ thống đang tạm gián đoạn. Vui lòng thử lại sau ít phút.")
     _ensure_notifications_table()
     row = (
         db.query(UserNotification)
@@ -254,7 +254,7 @@ def mark_all_notifications_read(
     db: Optional[Session] = Depends(get_db),
 ):
     if db is None:
-        raise HTTPException(status_code=503, detail="Database unavailable")
+        raise HTTPException(status_code=503, detail="Hệ thống đang tạm gián đoạn. Vui lòng thử lại sau ít phút.")
     _ensure_notifications_table()
     try:
         updated = (

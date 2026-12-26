@@ -48,7 +48,7 @@ async def synthesize_speech(
 ) -> Response:
     text = tts_service.normalize_text(payload.text)
     if not text:
-        raise HTTPException(status_code=400, detail="Nội dung cần đọc không được để trống")
+        raise HTTPException(status_code=400, detail="Nội dung cần đọc không được để trống.")
     try:
         wav_bytes, cached = await run_in_threadpool(tts_service.synthesize, text)
     except Exception as exc:
@@ -79,10 +79,10 @@ def prewarm_speech(
     if caller is not None and caller.role.upper() not in {"ADMIN", "HR"}:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Không có quyền kích hoạt prewarm âm thanh.",
+            detail="Bạn không có quyền thực hiện thao tác chuẩn bị âm thanh này.",
         )
     text = tts_service.normalize_text(payload.text)
     if not text:
-        raise HTTPException(status_code=400, detail="Nội dung cần đọc không được để trống")
+        raise HTTPException(status_code=400, detail="Nội dung cần đọc không được để trống.")
     background_tasks.add_task(tts_service.prewarm, text)
     return {"accepted": True, "voice": settings.KORVA_VOICE}

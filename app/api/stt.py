@@ -192,7 +192,7 @@ async def _stream_audio_to_disk(upload: UploadFile, target_path: Path, max_bytes
                 if total > max_bytes:
                     raise HTTPException(
                         status_code=413,
-                        detail=f"Audio vượt quá {settings.STT_MAX_UPLOAD_MB} MB",
+                        detail=f"Tệp âm thanh vượt quá giới hạn {settings.STT_MAX_UPLOAD_MB} MB.",
                     )
                 await run_in_threadpool(out.write, chunk)
     except Exception:
@@ -225,7 +225,7 @@ async def create_job(
     size_bytes = await _stream_audio_to_disk(audio, audio_path, max_bytes)
     if size_bytes == 0:
         audio_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=400, detail="Tệp audio rỗng")
+        raise HTTPException(status_code=400, detail="Tệp âm thanh rỗng.")
 
     job = {
         "id": job_id,
@@ -262,14 +262,14 @@ def get_job(
     with _jobs_lock:
         job = _jobs.get(job_id)
         if job is None:
-            raise HTTPException(status_code=404, detail="Không tìm thấy STT job")
+            raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ nhận diện giọng nói.")
         if (
             current_user.role.upper() not in {"ADMIN", "HR"}
             and job.get("owner_id") != current_user.user_id_num
         ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Bạn không có quyền truy cập STT job này.",
+                detail="Bạn không có quyền truy cập tác vụ nhận diện giọng nói này.",
             )
         return _public_job(dict(job))
 
