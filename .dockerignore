@@ -1,0 +1,17 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+venv/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+tests/
+docs/
+data/huggingface/
+data/tts_cache/
+data/stt_uploads/
+*.md
+

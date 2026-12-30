@@ -160,50 +160,88 @@ class STTService:
         audio = decode_audio(str(audio_path))
         return bool(audio.size and get_speech_timestamps(audio, **_VAD_PARAMETERS))
 
+    _ORIGINAL_HTTPX_CLIENT = httpx.Client
+
+    def _get_remote_client(self) -> httpx.Client:
+        if not hasattr(self, "_remote_http_client") or self._remote_http_client is None or self._remote_http_client.is_closed:
+            headers = {"ngrok-skip-browser-warning": "true"}
+            token = (getattr(settings, "STT_REMOTE_AUTH_TOKEN", "") or "").strip()
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            self._remote_http_client = httpx.Client(
+                timeout=httpx.Timeout(
+                    connect=10.0,
+                    read=float(settings.STT_REMOTE_TIMEOUT_SECONDS),
+                    write=60.0,
+                    pool=10.0,
+                ),
+                limits=httpx.Limits(max_keepalive_connections=4, max_connections=10),
+                headers=headers,
+            )
+        return self._remote_http_client
+
+    def close(self) -> None:
+        client = getattr(self, "_remote_http_client", None)
+        if client is not None and not client.is_closed:
+            try:
+                client.close()
+            except Exception:
+                pass
+            self._remote_http_client = None
+
     def _transcribe_remote(self, audio_path: Path, context: str) -> dict[str, Any]:
         started = time.perf_counter()
         base_url = settings.STT_REMOTE_BASE_URL.rstrip("/")
-        headers = {"ngrok-skip-browser-warning": "true"}
-        timeout = httpx.Timeout(settings.STT_REMOTE_TIMEOUT_SECONDS)
-        try:
-            with httpx.Client(timeout=timeout, headers=headers) as client:
-                with audio_path.open("rb") as audio_stream:
-                    response = client.post(
-                        f"{base_url}/api/v1/stt/jobs",
-                        files={
-                            "audio": (
-                                audio_path.name,
-                                audio_stream,
-                                self._audio_content_type(audio_path),
-                            )
-                        },
-                        data={
-                            "interview_id": "local-proxy",
-                            "question_id": audio_path.stem,
-                            "context": context,
-                        },
-                    )
-                response.raise_for_status()
-                remote_job = response.json()
-                remote_job_id = remote_job["id"]
-                deadline = time.monotonic() + settings.STT_REMOTE_TIMEOUT_SECONDS
-                while time.monotonic() < deadline:
-                    response = client.get(f"{base_url}/api/v1/stt/jobs/{remote_job_id}")
-                    response.raise_for_status()
-                    remote_job = response.json()
-                    if remote_job.get("status") == "completed":
-                        break
-                    if remote_job.get("status") == "failed":
-                        raise RuntimeError(
-                            remote_job.get("error") or "Whisper GPU worker failed"
+
+        def _execute_with_client(client: Any) -> dict[str, Any]:
+            with audio_path.open("rb") as audio_stream:
+                response = client.post(
+                    f"{base_url}/api/v1/stt/jobs",
+                    files={
+                        "audio": (
+                            audio_path.name,
+                            audio_stream,
+                            self._audio_content_type(audio_path),
                         )
-                    time.sleep(settings.STT_REMOTE_POLL_INTERVAL_SECONDS)
-                else:
-                    raise TimeoutError("Whisper GPU worker timed out")
+                    },
+                    data={
+                        "interview_id": "local-proxy",
+                        "question_id": audio_path.stem,
+                        "context": context,
+                    },
+                )
+            response.raise_for_status()
+            job_payload = response.json()
+            remote_job_id = job_payload["id"]
+            deadline = time.monotonic() + settings.STT_REMOTE_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
+                response = client.get(f"{base_url}/api/v1/stt/jobs/{remote_job_id}")
+                response.raise_for_status()
+                job_payload = response.json()
+                if job_payload.get("status") == "completed":
+                    return job_payload
+                if job_payload.get("status") == "failed":
+                    raise RuntimeError(
+                        job_payload.get("error") or "Whisper GPU worker failed"
+                    )
+                time.sleep(settings.STT_REMOTE_POLL_INTERVAL_SECONDS)
+            raise TimeoutError("Whisper GPU worker timed out")
+
+        try:
+            if httpx.Client is self._ORIGINAL_HTTPX_CLIENT:
+                remote_job = _execute_with_client(self._get_remote_client())
+            else:
+                headers = {"ngrok-skip-browser-warning": "true"}
+                token = (getattr(settings, "STT_REMOTE_AUTH_TOKEN", "") or "").strip()
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
+                with httpx.Client(
+                    timeout=httpx.Timeout(settings.STT_REMOTE_TIMEOUT_SECONDS),
+                    headers=headers,
+                ) as client:
+                    remote_job = _execute_with_client(client)
         except Exception as exc:
-            raise RuntimeError(
-                f"Loi ket noi Colab GPU STT ({base_url}): {str(exc)}. Vui long kiem tra Cell 3 tren Google Colab xem da khoi dong va URL ngrok dung chua."
-            ) from exc
+            raise RuntimeError("Remote STT worker unavailable") from exc
 
         remote_result = remote_job.get("result") or {}
         no_speech = remote_result.get("no_speech") is True
@@ -327,7 +365,9 @@ class STTService:
                 if rows:
                     return rows
             except Exception as exc:
-                print(f"--- STT DATASTORE SUPABASE FALLBACK: {exc} ---")
+                import logging
+
+                logging.getLogger(__name__).warning("STT datastore Supabase fallback: %s", exc)
 
         path = self._resolve_datastore_path()
         if path is None:
@@ -353,26 +393,48 @@ class STTService:
         return rows
 
     @staticmethod
-    def _load_supabase_aliases() -> list[dict[str, Any]]:
-        from supabase import create_client
+    def _fetch_all_table_rows(client: Any, table_name: str, columns: str, page_size: int = 1000) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            batch = (
+                client.table(table_name)
+                .select(columns)
+                .range(offset, offset + page_size - 1)
+                .execute()
+                .data
+                or []
+            )
+            rows.extend(batch)
+            if len(batch) < page_size:
+                break
+            offset += page_size
+        return rows
 
-        key = settings.SUPABASE_SERVICE_ROLE_KEY or settings.SUPABASE_ANON_KEY
-        client = create_client(settings.SUPABASE_URL, key)
-        terms = client.table("stt_terms").select(
-            "id,canonical_text,normalized_key,auto_correct,ambiguity_level"
-        ).execute().data or []
-        pronunciations = client.table("stt_term_pronunciations").select(
-            "term_id,pronunciation_text,is_verified"
-        ).execute().data or []
+    @classmethod
+    def _load_supabase_aliases(cls) -> list[dict[str, Any]]:
+        from app.core.database import get_supabase_admin
+
+        client = get_supabase_admin()
+        if client is None:
+            return []
+        terms = cls._fetch_all_table_rows(
+            client, "stt_terms", "id,canonical_text,normalized_key,auto_correct,ambiguity_level"
+        )
+        pronunciations = cls._fetch_all_table_rows(
+            client, "stt_term_pronunciations", "term_id,pronunciation_text,is_verified"
+        )
 
         aliases_by_term: dict[Any, list[str]] = {}
         for row in pronunciations:
+            if row.get("is_verified") is False:
+                continue
             value = str(row.get("pronunciation_text") or "").strip()
             if value:
                 aliases_by_term.setdefault(row.get("term_id"), []).append(value)
 
         try:
-            variants = client.table("stt_asr_variants").select("*").execute().data or []
+            variants = cls._fetch_all_table_rows(client, "stt_asr_variants", "*")
         except Exception:
             variants = []
         for row in variants:
@@ -391,6 +453,8 @@ class STTService:
 
         result = []
         for term in terms:
+            if term.get("auto_correct") is False:
+                continue
             canonical = str(term.get("canonical_text") or "").strip()
             if not canonical:
                 continue

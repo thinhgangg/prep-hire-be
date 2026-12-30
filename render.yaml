@@ -4,18 +4,32 @@ services:
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.render.txt
-    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --timeout-graceful-shutdown 30
     healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
       - key: APP_ENV
         value: production
+      - key: ENABLE_API_DOCS
+        value: "false"
       - key: STT_PREWARM_ENABLED
         value: "false"
       - key: AI_SERVICE_URL
+        sync: false
+      - key: DATABASE_URL
         sync: false
       - key: CORS_ORIGINS
         sync: false
       - key: JWT_SECRET
         sync: false
+      - key: INTERNAL_SERVICE_SECRET
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: STT_REMOTE_BASE_URL
+        sync: false
+      - key: TRUSTED_PROXIES
+        value: "*"
